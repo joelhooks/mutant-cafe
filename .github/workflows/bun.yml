@@ -29,7 +29,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Test Bun process ownership
         working-directory: packages/runner
-        run: bun ../../node_modules/vitest/vitest.mjs run test/bun.test.ts --maxWorkers=2
+        run: bun ../../node_modules/vitest/vitest.mjs run test/bun.test.ts test/bun-test-runner.test.ts --maxWorkers=2
       - name: Test Bun runtime flags and runner regressions
         working-directory: packages/runner
         run: bun ../../node_modules/vitest/vitest.mjs run test/round9.test.ts --maxWorkers=2

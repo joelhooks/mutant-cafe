@@ -65,22 +65,34 @@ function tokenize(input: string): Array<string> {
 }
 
 export interface ParsedBunTestScript {
+  readonly env: Readonly<Record<string, string>>;
+  readonly preArgs: ReadonlyArray<string>;
   readonly extraArgs: ReadonlyArray<string>;
   readonly patterns: ReadonlyArray<string>;
 }
 
 export function parseBunTestScript(script: string | undefined): ParsedBunTestScript {
-  if (!script || !isBunTestScript(script)) return { extraArgs: [], patterns: [] };
+  if (!script || !isBunTestScript(script)) return { env: {}, preArgs: [], extraArgs: [], patterns: [] };
   const segments = script.split(/&&|\|\||;/);
   const segment = segments.find((part) => isBunTestScript(part));
-  if (!segment) return { extraArgs: [], patterns: [] };
+  if (!segment) return { env: {}, preArgs: [], extraArgs: [], patterns: [] };
   const tokens = tokenize(segment);
   let i = 0;
-  // Skip leading env assignments (e.g. NODE_ENV=test)
-  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) i++;
-  // Skip `bun` and any flags before `test`
+  // Preserve leading env assignments (e.g. NODE_ENV=test)
+  const env: Record<string, string> = {};
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!)) {
+    const token = tokens[i]!;
+    const eq = token.indexOf("=");
+    env[token.slice(0, eq)] = token.slice(eq + 1);
+    i++;
+  }
+  // Preserve any Bun options before `test` (e.g. bun --env-file=.env.test test)
   if (tokens[i] === "bun") i++;
-  while (i < tokens.length && tokens[i] !== "test") i++;
+  const preArgs: Array<string> = [];
+  while (i < tokens.length && tokens[i] !== "test") {
+    preArgs.push(tokens[i]!);
+    i++;
+  }
   if (tokens[i] === "test") i++;
 
   const extraArgs: Array<string> = [];
@@ -112,7 +124,7 @@ export function parseBunTestScript(script: string | undefined): ParsedBunTestScr
     patterns.push(token);
     i += 1;
   }
-  return { extraArgs, patterns };
+  return { env, preArgs, extraArgs, patterns };
 }
 
 export interface BunPackageInfo {
@@ -305,7 +317,7 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
     const deps = new Set<string>();
     edges.set(file, deps);
     const dir = path.dirname(file);
-    for (const match of text.matchAll(/(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g)) {
+    for (const match of text.matchAll(/(?:from\s+|import\s*\(?\s*|require\s*\(\s*)["']([^"']+)["']/g)) {
       const specifier = match[1]!;
       let resolved: string | undefined;
       if (specifier.startsWith(".")) {
@@ -368,6 +380,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   const junitPath = path.join(reportDir, "junit.xml");
 
   const bunArgs = [
+    ...options.parsedScript.preArgs,
     "test",
     "--pass-with-no-tests",
     "--bail=1",
@@ -404,7 +417,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     yield* owned.trace("cold-spawn-start", { budgetMs: options.overallMs });
     const handle = yield* spawner.spawn(ChildProcess.make(command[0]!, command.slice(1), {
       cwd: options.dirPath,
-      env: owned.env,
+      env: { ...owned.env, ...options.parsedScript.env },
       detached: true,
       killSignal: "SIGKILL",
       forceKillAfter: "100 millis",

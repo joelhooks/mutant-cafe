@@ -3461,15 +3461,25 @@ function tokenize(input) {
   return tokens;
 }
 function parseBunTestScript(script) {
-  if (!script || !isBunTestScript(script)) return { extraArgs: [], patterns: [] };
+  if (!script || !isBunTestScript(script)) return { env: {}, preArgs: [], extraArgs: [], patterns: [] };
   const segments = script.split(/&&|\|\||;/);
   const segment = segments.find((part) => isBunTestScript(part));
-  if (!segment) return { extraArgs: [], patterns: [] };
+  if (!segment) return { env: {}, preArgs: [], extraArgs: [], patterns: [] };
   const tokens = tokenize(segment);
   let i = 0;
-  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++;
+  const env = {};
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+    const token = tokens[i];
+    const eq = token.indexOf("=");
+    env[token.slice(0, eq)] = token.slice(eq + 1);
+    i++;
+  }
   if (tokens[i] === "bun") i++;
-  while (i < tokens.length && tokens[i] !== "test") i++;
+  const preArgs = [];
+  while (i < tokens.length && tokens[i] !== "test") {
+    preArgs.push(tokens[i]);
+    i++;
+  }
   if (tokens[i] === "test") i++;
   const extraArgs = [];
   const patterns = [];
@@ -3500,7 +3510,7 @@ function parseBunTestScript(script) {
     patterns.push(token);
     i += 1;
   }
-  return { extraArgs, patterns };
+  return { env, preArgs, extraArgs, patterns };
 }
 function parseJsonSafe(raw) {
   try {
@@ -3649,7 +3659,7 @@ var selectBunRelatedTests = Effect7.fn("BunTest.selectBunRelatedTests")(function
     const deps = /* @__PURE__ */ new Set();
     edges.set(file, deps);
     const dir = path.dirname(file);
-    for (const match2 of text.matchAll(/(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g)) {
+    for (const match2 of text.matchAll(/(?:from\s+|import\s*\(?\s*|require\s*\(\s*)["']([^"']+)["']/g)) {
       const specifier = match2[1];
       let resolved;
       if (specifier.startsWith(".")) {
@@ -3695,6 +3705,7 @@ var executeBunTest = Effect7.fn("BunTest.execute")(function* (options) {
   );
   const junitPath = path.join(reportDir, "junit.xml");
   const bunArgs = [
+    ...options.parsedScript.preArgs,
     "test",
     "--pass-with-no-tests",
     "--bail=1",
@@ -3728,7 +3739,7 @@ var executeBunTest = Effect7.fn("BunTest.execute")(function* (options) {
     yield* owned.trace("cold-spawn-start", { budgetMs: options.overallMs });
     const handle = yield* spawner.spawn(ChildProcess3.make(command[0], command.slice(1), {
       cwd: options.dirPath,
-      env: owned.env,
+      env: { ...owned.env, ...options.parsedScript.env },
       detached: true,
       killSignal: "SIGKILL",
       forceKillAfter: "100 millis",
@@ -4192,7 +4203,7 @@ Vitest timed out after ${overallMs}ms overall, including startup.
           Effect8.provideService(FileSystem9.FileSystem, fs),
           Effect8.provideService(Path7.Path, path)
         );
-        return yield* executeBunTest({
+        const run2 = yield* executeBunTest({
           dirPath: dir.path,
           targets: relatedFiles,
           parsedScript: pkgInfo.parsed,
@@ -4209,6 +4220,10 @@ Vitest timed out after ${overallMs}ms overall, including startup.
           Effect8.provideService(Path7.Path, path),
           Effect8.provideService(ChildProcessSpawner7.ChildProcessSpawner, spawner)
         );
+        if (relatedFiles.length === 0 && run2.status === "passed") {
+          return { ...run2, status: "untested" };
+        }
+        return run2;
       }
       const related = yield* execute2(dir, ["related", file, "--run", "--passWithNoTests"], timeoutMs, testTimeoutMs);
       if (related.status !== "untested") return related;

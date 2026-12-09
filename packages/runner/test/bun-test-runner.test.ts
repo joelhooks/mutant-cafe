@@ -1,3 +1,7 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous availability gate for skipIf before Effect runtime starts.
+import { existsSync } from "node:fs";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous path join for Bun executable availability gate.
+import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { TestRunner } from "@mutant-cafe/core";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -6,6 +10,17 @@ import * as FileSystem from "effect/FileSystem";
 import { isBunTestScript, parseBunJunit, parseBunTestScript, selectBunRelatedTests } from "../src/BunTest.ts";
 import { preflight } from "../src/Preflight.ts";
 import { TestRunnerLive } from "../src/TestRunner.ts";
+
+const hasBun = (() => {
+  if (process.versions.bun !== undefined) return true;
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  const candidates = [
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, "bun")),
+    ...(process.env.BUN_INSTALL ? [join(process.env.BUN_INSTALL, "bin", "bun")] : []),
+    ...(process.env.HOME ? [join(process.env.HOME, ".bun", "bin", "bun")] : []),
+  ];
+  return candidates.some((candidate) => existsSync(candidate));
+})();
 
 it("detects bun test scripts and rejects non-bun runners", () => {
   expect(isBunTestScript("bun test")).toBe(true);
@@ -24,14 +39,18 @@ it("detects bun test scripts and rejects non-bun runners", () => {
 
 it("parses bun test script flags while stripping runner-controlled flags", () => {
   expect(parseBunTestScript("bun test --pass-with-no-tests")).toEqual({
+    env: {},
+    preArgs: [],
     extraArgs: [],
     patterns: [],
   });
   expect(
     parseBunTestScript(
-      "NODE_ENV=test bun test --preload ./setup.ts --bail=2 --timeout 3000 --reporter=junit --reporter-outfile=out.xml --concurrent test/unit",
+      "NODE_ENV=test FOO=bar bun --env-file=.env.test test --preload ./setup.ts --bail=2 --timeout 3000 --reporter=junit --reporter-outfile=out.xml --concurrent test/unit",
     ),
   ).toEqual({
+    env: { NODE_ENV: "test", FOO: "bar" },
+    preArgs: ["--env-file=.env.test"],
     extraArgs: ["--preload", "./setup.ts", "--concurrent"],
     patterns: ["test/unit"],
   });
@@ -80,9 +99,14 @@ it.live("selects related bun test files via static import graph", () =>
     yield* fs.writeFileString(`${root}/src/a.ts`, "export const a = 1;\n");
     yield* fs.writeFileString(`${root}/src/b.ts`, 'import { a } from "./a.ts"; export const b = a + 1;\n');
     yield* fs.writeFileString(`${root}/src/unrelated.ts`, "export const u = 99;\n");
+    yield* fs.writeFileString(`${root}/src/side-effect.ts`, "globalThis.__mcSideEffect = true;\n");
     yield* fs.writeFileString(
       `${root}/test/b.test.ts`,
       'import { expect, test } from "bun:test"; import { b } from "../src/b.ts"; test("b", () => expect(b).toBe(2));\n',
+    );
+    yield* fs.writeFileString(
+      `${root}/test/side-effect.test.ts`,
+      'import "../src/side-effect.ts"; import { expect, test } from "bun:test"; test("se", () => expect(true).toBe(true));\n',
     );
     yield* fs.writeFileString(
       `${root}/test/unrelated.test.ts`,
@@ -90,12 +114,13 @@ it.live("selects related bun test files via static import graph", () =>
     );
 
     expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts"]);
+    expect(yield* selectBunRelatedTests(root, "src/side-effect.ts")).toEqual(["./test/side-effect.test.ts"]);
     expect(yield* selectBunRelatedTests(root, "src/unrelated.ts")).toEqual(["./test/unrelated.test.ts"]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );
 
-it.live("runs bun test baseline, catches failing mutants, misses surviving mutants, and handles timeouts", () =>
+it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses surviving mutants, and handles timeouts", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-e2e-" }).pipe(Effect.flatMap(fs.realPath));

@@ -335,7 +335,7 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
         );
-        return yield* executeBunTest({
+        const run = yield* executeBunTest({
           dirPath: dir.path,
           targets: relatedFiles,
           parsedScript: pkgInfo.parsed,
@@ -350,6 +350,10 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
           Effect.provideService(Path.Path, path),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         );
+        if (relatedFiles.length === 0 && run.status === "passed") {
+          return { ...run, status: "untested" as const };
+        }
+        return run;
       }
       const related = yield* execute(dir, ["related", file, "--run", "--passWithNoTests"], timeoutMs, testTimeoutMs);
       if (related.status !== "untested") return related;
