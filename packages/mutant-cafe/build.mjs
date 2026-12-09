@@ -21,6 +21,8 @@ await build({
     [`@mutant-cafe/${name}`, resolve(root, `packages/${name}/src/index.ts`)])),
 });
 await chmod(resolve(packageDir, "dist/bin.js"), 0o755);
+await copyFile(resolve(packageDir, "dist/bin.js"), resolve(root, "bin/mutant-cafe.js"));
+await chmod(resolve(root, "bin/mutant-cafe.js"), 0o755);
 await copyFile(resolve(root, "LICENSE"), resolve(packageDir, "LICENSE"));
 const readme = await readFile(resolve(root, "README.md"), "utf8");
 await writeFile(resolve(packageDir, "README.md"), readme +
