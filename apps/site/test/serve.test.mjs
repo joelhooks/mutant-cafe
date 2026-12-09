@@ -37,6 +37,13 @@ test("the built page serves the README heading and cargo-mutants credit", async 
   assert.ok(html.includes(`<a href="${escapeHtml(credit)}">cargo-mutants</a>`));
   assert.doesNotMatch(html, /<meta name="robots"[^>]*noindex/, "the launched site must be indexable");
   assert.ok(html.includes('<a href="https://ratstack.sh">rat-stack</a>'), "page must link rat-stack");
+  const repo = "https://github.com/joelhooks/mutant-cafe";
+  const header = /<header\b[^>]*>([\s\S]*?)<\/header>/.exec(html)?.[1];
+  assert.ok(header, "page must have a header");
+  assert.ok(header.includes(`<a href="${repo}">GitHub</a>`), "header must link the GitHub repo");
+  assert.ok(html.indexOf("<header") < html.indexOf("<main"), "header must come before the README content");
+  const footer = /<footer\b[^>]*>([\s\S]*?)<\/footer>/.exec(html)?.[1];
+  assert.ok(footer?.includes(`href="${repo}"`), "footer must link the GitHub repo");
   assert.match(html, /<meta property="og:image" content="https:\/\/mutant\.cafe\/banner\.jpg">/);
   assert.match(html, /<meta name="twitter:image" content="https:\/\/mutant\.cafe\/banner\.jpg">/);
   const image = await readFile(new URL("../dist/client/banner.jpg", import.meta.url));

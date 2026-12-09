@@ -12,20 +12,33 @@ export const view = (
   title: site.title,
   lang: "en",
   canonical: site.origin,
-  body: h.main(
-    [],
-    Markdown.viewBlocks(model.document, {
-      views: {
-        Image: (image) =>
-          image.url === site.readmeImage
-            ? h.img([
-                h.Src(site.image),
-                h.Alt(image.alt),
-                h.Width("1200"),
-                h.Height("630"),
-              ])
-            : Markdown.defaultViews.Image(image),
-      },
-    }),
-  ),
+  body: h.div([], [
+    h.header(
+      [h.Class("site-bar")],
+      [
+        h.a([h.Href("/"), h.Class("site-name")], [site.title]),
+        h.a([h.Href(site.repo)], ["GitHub"]),
+      ],
+    ),
+    h.main(
+      [],
+      Markdown.viewBlocks(model.document, {
+        views: {
+          Image: (image) =>
+            image.url === site.readmeImage
+              ? h.img([
+                  h.Src(site.image),
+                  h.Alt(image.alt),
+                  h.Width("1200"),
+                  h.Height("630"),
+                ])
+              : Markdown.defaultViews.Image(image),
+        },
+      }),
+    ),
+    h.footer(
+      [h.Class("site-bar")],
+      [h.a([h.Href(site.repo)], ["Source on GitHub"])],
+    ),
+  ]),
 });
