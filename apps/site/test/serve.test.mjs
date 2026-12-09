@@ -42,6 +42,9 @@ test("the built page serves the README heading and cargo-mutants credit", async 
   assert.ok(header, "page must have a header");
   assert.ok(header.includes(`<a href="${repo}">GitHub</a>`), "header must link the GitHub repo");
   assert.ok(html.indexOf("<header") < html.indexOf("<main"), "header must come before the README content");
+  assert.ok(!header.includes("mutant.cafe"), "the poster names the site; the header must not repeat it");
+  assert.match(html, /<title>mutant\.cafe: mutation testing for Effect TypeScript<\/title>/);
+  assert.ok(html.indexOf("Mutation testing for") < html.indexOf('src="/banner.jpg"'), "the pitch must sit above the poster");
   const footer = /<footer\b[^>]*>([\s\S]*?)<\/footer>/.exec(html)?.[1];
   assert.ok(footer?.includes(`href="${repo}"`), "footer must link the GitHub repo");
   assert.match(html, /<meta property="og:image" content="https:\/\/mutant\.cafe\/banner\.jpg">/);

@@ -1,5 +1,6 @@
 export const site = {
   title: "mutant.cafe",
+  pitch: "mutation testing for Effect TypeScript",
   origin: "https://mutant.cafe",
   repo: "https://github.com/joelhooks/mutant-cafe",
   image: "/banner.jpg",
