@@ -18,13 +18,15 @@ const isBanner = (block: Block | undefined): boolean =>
     (inline) => inline._tag === "Image" && inline.url === site.readmeImage,
   );
 
-const pitchBeforeBanner = (
+const firstScreen = (
   blocks: ReadonlyArray<Block>,
 ): ReadonlyArray<Block> => {
   const [heading, banner, pitch, ...rest] = blocks;
-  return heading && pitch && isBanner(banner) && banner
-    ? [heading, pitch, banner, ...rest]
-    : blocks;
+  if (!heading || !pitch || !banner || !isBanner(banner)) return blocks;
+  const install = rest.find(isInstallSnippet);
+  return install
+    ? [heading, pitch, install, banner, ...rest.filter((block) => block !== install)]
+    : [heading, pitch, banner, ...rest];
 };
 
 const copyLabel = (status: typeof CopyStatus.Type): string =>
@@ -91,15 +93,15 @@ export const view = (
       [h.Class("site-bar")],
       [
         h.a(
-          [h.Class("icon-link"), h.Href(site.repo), h.AriaLabel("GitHub repository")],
-          [icon(h, GithubIcon, "icon")],
+          [h.Class("repo-button"), h.Href(site.repo), h.AriaLabel("GitHub repository")],
+          [icon(h, GithubIcon, "icon"), h.span([h.AriaHidden(true)], ["GitHub"])],
         ),
       ],
     ),
     h.main(
       [h.Id("content")],
       Markdown.viewBlocks(
-        { ...model.document, blocks: pitchBeforeBanner(model.document.blocks) },
+        { ...model.document, blocks: firstScreen(model.document.blocks) },
         {
           views: {
             Paragraph: (paragraph, content) =>
