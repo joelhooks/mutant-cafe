@@ -22,6 +22,8 @@ export const renderDocument: Server.DocumentRenderer = (application, assets) =>
       '<meta name="theme-color" content="#ff3d7f">',
       `<meta property="og:image" content="${site.origin}${site.image}">`,
       '<meta name="twitter:card" content="summary_large_image">',
+      // The copy button needs the client; without it, hide the button.
+      "<noscript><style>.copy{display:none}.snippet pre{padding-inline-end:1.25rem}</style></noscript>",
       `<meta name="twitter:image" content="${site.origin}${site.image}">`,
     ].join("\n"),
   });
