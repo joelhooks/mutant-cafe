@@ -83,7 +83,9 @@ export class TestRunner extends Context.Service<
       dir: ScratchDir,
       file: string,
       timeoutMs: number,
-      testTimeoutMs?: number
+      testTimeoutMs?: number,
+      /** The file is proven loaded by the full suite (reachability probe), so a passing fallback run means a survivor. */
+      reachable?: boolean
     ) => Effect.Effect<TestRun, TestSpawnError>;
   }
 >()("mutant.cafe/TestRunner") {}

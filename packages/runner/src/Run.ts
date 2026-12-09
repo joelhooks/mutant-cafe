@@ -110,6 +110,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       }
     }), { concurrency: jobs, discard: true });
     const unreachable = new Map<string, ReachabilityProbe>();
+    const reachable = new Set<string>();
     const selectRelated = tests.selectRelated;
     const probeReachability = tests.probeReachability;
     if (input.state.baseline.probeSupported && selectRelated && probeReachability) {
@@ -131,6 +132,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
         if (probe) {
           yield* input.probe(probe);
           if (probe.status === "unreachable") unreachable.set(file, probe);
+          else if (probe.status === "reachable") reachable.add(file);
         }
       }
     }
@@ -218,7 +220,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
           dir.apply(mutant),
           () => Effect.gen(function* () {
             if (tests.invalidate) yield* tests.invalidate(dir, localFile);
-            return yield* tests.runRelated(dir, localFile, timeoutMs, testTimeoutMs);
+            return yield* tests.runRelated(dir, localFile, timeoutMs, testTimeoutMs, reachable.has(localFile));
           }),
           // Restore and re-invalidate even on interruption before leasing again.
           () => Effect.gen(function* () {
