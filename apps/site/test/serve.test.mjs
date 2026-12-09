@@ -52,6 +52,8 @@ test("the built page serves the README heading and cargo-mutants credit", async 
   assert.ok(html.indexOf("Mutation testing for") < html.indexOf('src="/banner.jpg"'), "the pitch must sit above the poster");
   const snippet = /<div class="snippet"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
   assert.ok(snippet?.includes("npm install -D mutant-cafe"), "the install snippet must render");
+  assert.ok(html.indexOf('class="snippet"') < html.indexOf('src="/banner.jpg"'), "the install command must be on the first screen, above the poster");
+  assert.match(headerLink[2], /<span aria-hidden="true">GitHub<\/span>/, "the header button must say GitHub next to the mark");
   assert.match(snippet, /<button aria-label="Copy install commands"[^>]*type="button"/, "the copy button must be a labelled button");
   assert.match(html, /<noscript><style>\.copy\{display:none\}/, "without JS the copy button must be hidden");
   assert.match(html, /<img(?=[^>]*\bsrc="\/banner\.jpg")(?=[^>]*\bwidth="1200")(?=[^>]*\bheight="630")[^>]*>/, "the poster keeps its dimensions so the layout does not shift");

@@ -59,6 +59,21 @@ header.site-bar > * { grid-column: wide; justify-self: end; }
 }
 .icon-link:hover { background: var(--tint); color: var(--link); }
 .icon { width: 24px; height: 24px; flex: none; }
+.repo-button {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-height: 44px;
+  padding-inline: 1rem 1.15rem;
+  border: 2px solid var(--ink);
+  border-radius: 999px;
+  color: var(--ink);
+  font-weight: 650;
+  text-decoration: none;
+  transition: background-color .15s ease, color .15s ease;
+}
+.repo-button:hover { background: var(--ink); color: var(--paper); }
+.repo-button .icon { width: 22px; height: 22px; }
 
 /* The README's h1 stays in the document outline; the poster says the name. */
 main > h1:first-child {
