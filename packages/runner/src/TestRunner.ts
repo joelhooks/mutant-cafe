@@ -272,12 +272,14 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       const run = choice === "cold" ? cold : warm;
       return { runnerMode: choice, runnerModeReason: modeReason, calibration, testableMutants: mutants, hostPid: run.hostPid };
     }),
-    runRelated: Effect.fn("TestRunner.runRelated")(function* (dir: ScratchDir, file: string, timeoutMs: number, testTimeoutMs?: number) {
+    runRelated: Effect.fn("TestRunner.runRelated")(function* (dir: ScratchDir, file: string, timeoutMs: number, testTimeoutMs?: number, reachable = false) {
       const related = yield* execute(dir, ["related", file, "--run", "--passWithNoTests"], timeoutMs, testTimeoutMs);
       if (related.status !== "untested") return related;
       const remaining = Math.max(1, timeoutMs - related.durationMs);
       const full = yield* execute(dir, ["run", "--passWithNoTests"], remaining, testTimeoutMs);
-      return { ...full, status: full.status === "passed" ? "untested" as const : full.status, durationMs: related.durationMs + full.durationMs, backstopMs: (related.backstopMs ?? 0) + (full.backstopMs ?? 0),
+      // A pass proves nothing when we cannot tell whether the suite loaded the file.
+      // When the reachability probe proved it does, a pass means the mutant survived.
+      return { ...full, status: full.status === "passed" && !reachable ? "untested" as const : full.status, durationMs: related.durationMs + full.durationMs, backstopMs: (related.backstopMs ?? 0) + (full.backstopMs ?? 0),
         output: related.output + "\nFull-suite fallback:\n" + full.output };
     })
   });

@@ -69,7 +69,8 @@ describe("real vitest mutation runs", () => {
       const offset = original.lastIndexOf("1");
       const items = [2, 1].map(value => ({ ...mutation(original, `dynamic-${value}`, ""), file: "src/dynamic.ts", replacement: { startOffset: offset, endOffset: offset + 1, text: String(value) } }));
       const report = yield* withPorts(runMutants({ ...config(dir.path), cold: true }, Stream.fromIterable(items)), []);
-      expect(report.results.map(result => result.outcome)).toEqual(["caught", "untested"]);
+      // dynamic-1 is equivalent: the probe proved the suite loads the file and the tests pass, so it survives.
+      expect(report.results.map(result => result.outcome)).toEqual(["caught", "missed"]);
       expect(report.reachabilityProbes).toHaveLength(1);
       expect(report.reachabilityProbes![0]!.status).toBe("reachable");
       expect(report.results.every(result => result.testCommand.length > 0)).toBe(true);
@@ -328,6 +329,20 @@ describe("real vitest mutation runs", () => {
     yield* fs.remove(`${dir.path}/test/indirect.test.ts`);
     expect((yield* tests.runRelated(dir, "src/orphan.ts", 5000)).status).toBe("untested");
   }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
+
+  it.live("reports a survivor as missed when the probe proved the full-suite fallback loads the file", () => Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* selectionFixture;
+    const original = "export const value = () => 1;";
+    yield* fs.writeFileString(`${dir.path}/src/orphan.ts`, original);
+    // No static import, so related selection finds nothing; the test loads the module but never checks value().
+    yield* fs.writeFileString(`${dir.path}/test/indirect.test.ts`, 'import { it, expect } from "vitest"; const file = "../src/orphan.ts"; it("loads", async () => { const m = await import(file); expect(typeof m.value).toBe("function"); });');
+    const startOffset = original.indexOf("1");
+    const item = { ...mutation(original, "orphan-2", ""), file: "src/orphan.ts", replacement: { startOffset, endOffset: startOffset + 1, text: "2" } };
+    const report = yield* withPorts(runMutants(config(dir.path), Stream.make(item)), []);
+    expect(report.reachabilityProbes?.map(probe => probe.status)).toEqual(["reachable"]);
+    expect(report.results[0]?.outcome, report.results[0]?.output).toBe("missed");
+  }).pipe(Effect.scoped, Effect.provide(live)), 30_000);
 
   it.live("does not credit slow tests that never call the Effect.never mutant (B9)", () => Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
