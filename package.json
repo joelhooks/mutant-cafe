@@ -2,6 +2,9 @@
   "name": "mutant-cafe-workspace",
   "private": true,
   "type": "module",
+  "bin": {
+    "mutant-cafe": "./bin/mutant-cafe.mjs"
+  },
   "packageManager": "pnpm@11.3.0",
   "engines": { "node": ">=24.18.0" },
   "scripts": {
@@ -11,6 +14,12 @@
     "build": "pnpm --filter mutant-cafe build",
     "pack": "node scripts/pack-smoke.mjs --pack-only",
     "pack:smoke": "node scripts/pack-smoke.mjs"
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.1.2",
+    "@xstate/effect": "1.0.0-alpha.12",
+    "effect": "4.1.2",
+    "xstate": "6.0.0-alpha.73"
   },
   "devDependencies": {
     "@effect/language-service": "0.87.5",

@@ -7,6 +7,19 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@effect/platform-node':
+        specifier: 4.1.2
+        version: 4.1.2(effect@4.1.2)(redis@6.3.1)
+      '@xstate/effect':
+        specifier: 1.0.0-alpha.12
+        version: 1.0.0-alpha.12(effect@4.1.2)(xstate@6.0.0-alpha.73)
+      effect:
+        specifier: 4.1.2
+        version: 4.1.2
+      xstate:
+        specifier: 6.0.0-alpha.73
+        version: 6.0.0-alpha.73
     devDependencies:
       '@effect/language-service':
         specifier: 0.87.5
@@ -980,60 +993,96 @@ packages:
     resolution: {integrity: sha512-WxY+nUP25AxGWVB1EgTO2TS5yN9zZA/3orVMh0SuJ4CuIDZ/xXJu5k9iMSrYixuj6QBva+iQsCbrMKxxUo3zgg==}
     cpu: [arm64]
     os: [darwin]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-darwin-arm64@0.2.3':
     resolution: {integrity: sha512-wfzYR0qEXUm6zJA0+hEwQGkYphhPahuzD3yrJ1s/SGV/b8b5Zv7ZzV6xHUolDI5AcuqNE9Kxji8VI0knebfhGA==}
     cpu: [arm64]
     os: [darwin]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-darwin-x64@0.2.0':
     resolution: {integrity: sha512-DAPPKFCxs1pPcF5hlQeuNOqIgFIxYTMbqzIiv5VmaaLMpBRvq/M68V9IWfhgOP1l0XucgAG33l8CiGCPIwTlaw==}
     cpu: [x64]
     os: [darwin]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-darwin-x64@0.2.3':
     resolution: {integrity: sha512-CP8tmyZx4eZcQn1K1AUMV5g2E6EB0EA6zKZ/otYqQ/Sh5RX/TKC2GX/x93UJiAaCCAuG1eAQ63ZQRx6ACKkfSw==}
     cpu: [x64]
     os: [darwin]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-linux-arm64@0.2.0':
     resolution: {integrity: sha512-+4Bql/5SXuEz6Nsq4fcttv82Nu7DnhrZI2fYYln7LUBFwQjS6Ul8DaXO7OZhkbT9BWLNvriwT31LXVEJwfmjkg==}
     cpu: [arm64]
     os: [linux]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-linux-arm64@0.2.3':
     resolution: {integrity: sha512-zXXYAymwF6DQMiEXygA/AVv6mWC2gpFET0UzkUIzn+QRwnEIq9RF05SNwMr6CpiAJxGQcsaB+p/U49DdsYIlDA==}
     cpu: [arm64]
     os: [linux]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-linux-x64@0.2.0':
     resolution: {integrity: sha512-MF3HC+ctlM7xYX/iggq8gBhjdQ8A5Ot5828LeWvVKLeFA9Ei3Gtxumm75qLjTIYrNXHYnv9GjDvvwCFe/mqbgg==}
     cpu: [x64]
     os: [linux]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-linux-x64@0.2.3':
     resolution: {integrity: sha512-R/peZOwSG1pDX9VOqWEEVBslGYqA2kwemWo+ik81AHeuI3BdC2r8vu6DX8uUmZuw+HG6GUdfJjlZl+828DUkiA==}
     cpu: [x64]
     os: [linux]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-win32-x64@0.2.0':
     resolution: {integrity: sha512-yxSbAzG2K9z9EsxEb+NGAMWKIeZEAXTIIQuoIz53sYyJFSZvdK27J1Zo3kRAXNQjCbBfmrqcgNbnG16D+zx92w==}
     cpu: [x64]
     os: [win32]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs-win32-x64@0.2.3':
     resolution: {integrity: sha512-ev+HHGlKelDaw9sMtQEkYJE2N1tg8dC/9EwTslVvt22XtD/VQhkXFjAlLTIxEO3xZzXiQsdFHWb8RX+CJLF8FQ==}
     cpu: [x64]
     os: [win32]
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
 
   '@yielded/effect-tsrs@0.2.0':
     resolution: {integrity: sha512-OUk6AVK2z6VGPkMn7vE1axevNZmeoCkLGXF/rYa7d1kJ/Jl06su/FKwgoacABUmL4lyfNUvE8Y0twU21WXtXtg==}
     engines: {node: '>=22.14'}
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
     hasBin: true
 
   '@yielded/effect-tsrs@0.2.3':
     resolution: {integrity: sha512-UKEo439hWTpRuFJFjqHpNas3Z1ZVxYV6Mg/A1k3B1lH8PF11JGXKT8Ja+yAa73QDPuFxNFMCQErFUCOSw7wQwQ==}
     engines: {node: '>=22.14'}
+    deprecated: |-
+      Deprecated in favor of official @effect/tsgo (https://github.com/Effect-TS/tsgo) which ships first-party tsrs support
+          (effect-tsgo tsrs).
     hasBin: true
 
   alchemy@2.0.0-beta.85:

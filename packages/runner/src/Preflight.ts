@@ -20,10 +20,13 @@ const issues = [];
 const pkg = JSON.parse(await readFile("package.json", "utf8").catch(error => { if (error.code === "ENOENT") return "{}"; throw error; }));
 const script = pkg.scripts?.test;
 const vitestScript = !script || /(?:^|[\s/])vitest(?=\s|$|[;&|])/.test(script);
+const bunTestScript = typeof script === "string" && /(?:^|[\s;&|])bun(?:\s+--?\S+(?:=\S+)?)*\s+test(?=\s|$|[;&|])/.test(script);
 const delegated = script && /(?:\bturbo\s+(?:run\s+)?test\b|\bpnpm\s+(?:-r|--recursive|--filter\s+\S+)\s+(?:run\s+)?test\b)/.test(script);
-const otherRunner = script && /(?:^|&&\s*|;\s*)(?:(?:pnpm\s+exec|npx)\s+)?(?:node\s+(?:\S+\s+)*--test(?=\s|$)|(?:jest|mocha|ava|tap)(?=\s|$)|bun\s+test(?=\s|$))/.test(script);
-if (otherRunner) {
-  issues.push({ kind: "runner", reason: 'package.json scripts.test = ' + JSON.stringify(script) + '; mutant.cafe only runs Vitest' });
+const otherRunner = !bunTestScript && script && /(?:^|&&\s*|;\s*)(?:(?:pnpm\s+exec|npx)\s+)?(?:node\s+(?:\S+\s+)*--test(?=\s|$)|(?:jest|mocha|ava|tap)(?=\s|$))/.test(script);
+if (bunTestScript) {
+  // Handled by the first-class bun test runner; skip Vitest-specific preflight.
+} else if (otherRunner) {
+  issues.push({ kind: "runner", reason: 'package.json scripts.test = ' + JSON.stringify(script) + '; mutant.cafe only runs Vitest or bun test' });
 } else {
   if (!vitestScript) issues.push({ kind: "warning", reason: 'package.json scripts.test = ' + JSON.stringify(script) + (delegated ? '; delegated test runner: Vitest selection is unverified' : '; unknown test wrapper: Vitest selection is unverified') });
   // Resolve from the adopter's package, not mutant.cafe's bundled dependencies.
