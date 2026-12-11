@@ -11,6 +11,7 @@ export const RunConfig = Schema.Struct({
   functionFilter: Schema.Array(Schema.String),
   inDiff: Schema.optional(Schema.String),
   exportedOnly: Schema.optional(Schema.Boolean),
+  runner: Schema.optional(Schema.Literals(["vitest", "bun"])),
   cold: Schema.optional(Schema.Boolean),
   warm: Schema.optional(Schema.Boolean),
   jobs: Schema.Int,

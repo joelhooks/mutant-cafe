@@ -1,0 +1,195 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous availability gate for skipIf before Effect runtime starts.
+import { existsSync } from "node:fs";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous path join for Bun executable availability gate.
+import { join } from "node:path";
+import { expect, it } from "@effect/vitest";
+import { TestRunner } from "@mutant-cafe/core";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import { parseBunJunit, parseBunTestScript, selectBunRelatedTests } from "../src/BunTest.ts";
+import { preflight } from "../src/Preflight.ts";
+import { TestRunnerLive } from "../src/TestRunner.ts";
+
+const hasBun = (() => {
+  if (process.versions.bun !== undefined) return true;
+  const delimiter = process.platform === "win32" ? ";" : ":";
+  const candidates = [
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, "bun")),
+    ...(process.env.BUN_INSTALL ? [join(process.env.BUN_INSTALL, "bin", "bun")] : []),
+    ...(process.env.HOME ? [join(process.env.HOME, ".bun", "bin", "bun")] : []),
+  ];
+  return candidates.some((candidate) => existsSync(candidate));
+})();
+
+it("only reads direct Bun commands and preserves filters after bare --bail", () => {
+  expect(parseBunTestScript("echo bun test && vitest run")).toEqual(parseBunTestScript());
+  expect(parseBunTestScript("bun run vitest")).toEqual(parseBunTestScript());
+  expect(parseBunTestScript("bun test --bail test/unit").args).toEqual(["test/unit"]);
+});
+
+it("parses bun test script flags while stripping runner-controlled flags", () => {
+  expect(parseBunTestScript("bun test --pass-with-no-tests")).toEqual({
+    env: {},
+    preArgs: [],
+    args: [],
+  });
+  expect(
+    parseBunTestScript(
+      "NODE_ENV=test FOO=bar bun --env-file=.env.test test --preload ./setup.ts --bail=2 --timeout 3000 --reporter=junit --reporter-outfile=out.xml --concurrent test/unit",
+    ),
+  ).toEqual({
+    env: { NODE_ENV: "test", FOO: "bar" },
+    preArgs: ["--env-file=.env.test"],
+    args: ["--preload", "./setup.ts", "--concurrent", "test/unit"],
+  });
+});
+
+it("parses Bun JUnit XML timings and failure counts", () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="3" assertions="4" failures="1" skipped="0" time="0.412">
+  <testsuite name="test/math.test.ts" file="test/math.test.ts" tests="3" assertions="4" failures="1" skipped="0" time="0.250" hostname="host">
+    <testsuite name="math" file="test/math.test.ts" line="5" tests="3" assertions="4" failures="1" skipped="0" time="0.030" hostname="host">
+      <testcase name="adds" classname="math" time="0.012" file="test/math.test.ts" line="6" assertions="2" />
+      <testcase name="subtracts" classname="math" time="0.025" file="test/math.test.ts" line="10" assertions="2" />
+    </testsuite>
+  </testsuite>
+</testsuites>`;
+  const parsed = parseBunJunit(xml);
+  expect(parsed.tests).toBe(3);
+  expect(parsed.failures).toBe(1);
+  expect(parsed.errors).toBe(0);
+  expect(parsed.testFiles).toEqual(["test/math.test.ts"]);
+  expect(parsed.testFileDurations).toEqual({ "test/math.test.ts": 250 });
+  expect(parsed.testDurations).toEqual({ "test/math.test.ts": 25 });
+});
+
+it.live("default Vitest preflight still refuses Bun scripts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-preflight-" }).pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(
+      `${root}/package.json`,
+      JSON.stringify({ name: "bun-pkg", type: "module", scripts: { test: "bun test --pass-with-no-tests" } }),
+    );
+    const issues = yield* preflight(root, undefined, 10_000);
+    expect(issues.some(issue => issue.kind === "runner")).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live("selects related bun test files via static import graph", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-related-" }).pipe(Effect.flatMap(fs.realPath));
+    yield* fs.makeDirectory(`${root}/src`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/test`, { recursive: true });
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ name: "bun-pkg", type: "module" }));
+    yield* fs.writeFileString(`${root}/src/a.ts`, "export const a = 1;\n");
+    yield* fs.writeFileString(`${root}/src/b.ts`, 'import { a } from "./a.ts"; export const b = a + 1;\n');
+    yield* fs.writeFileString(`${root}/src/unrelated.ts`, "export const u = 99;\n");
+    yield* fs.writeFileString(`${root}/src/side-effect.ts`, "globalThis.__mcSideEffect = true;\n");
+    yield* fs.writeFileString(
+      `${root}/test/b.test.ts`,
+      'import { expect, test } from "bun:test"; import { b } from "../src/b.ts"; test("b", () => expect(b).toBe(2));\n',
+    );
+    yield* fs.writeFileString(
+      `${root}/test/side-effect.test.ts`,
+      'import "../src/side-effect.ts"; import { expect, test } from "bun:test"; test("se", () => expect(true).toBe(true));\n',
+    );
+    yield* fs.writeFileString(
+      `${root}/test/unrelated.test.ts`,
+      'import { expect, test } from "bun:test"; import { u } from "../src/unrelated.ts"; test("u", () => expect(u).toBe(99));\n',
+    );
+
+    expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts"]);
+    expect(yield* selectBunRelatedTests(root, "src/side-effect.ts")).toEqual(["./test/side-effect.test.ts"]);
+    expect(yield* selectBunRelatedTests(root, "src/unrelated.ts")).toEqual(["./test/unrelated.test.ts"]);
+    expect(yield* selectBunRelatedTests(root, "src/a.ts", parseBunTestScript("bun test --preload ./setup.ts"))).toEqual([]);
+    for (const [file, text] of [
+      ["test/other.test.ts", 'import { a } from "@/a"'],
+      ["test/other.test.ts", 'mock.module("../src/a", () => ({}))'],
+      ["tsconfig.json", '{"compilerOptions":{"paths":{"@/*":["src/*"]}}}'],
+      ["bunfig.toml", '[test]\npreload = ["./setup.ts"]'],
+    ] as const) {
+      yield* fs.writeFileString(`${root}/${file}`, text);
+      expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual([]);
+      yield* fs.remove(`${root}/${file}`);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live.skipIf(!hasBun)("runs preload-dependent tests in the full suite even with a direct importer", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-preload-" }).pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test --preload ./setup.ts" } }));
+    yield* fs.writeFileString(`${root}/value.ts`, "export const value = 1;");
+    yield* fs.writeFileString(`${root}/setup.ts`, 'import { value } from "./value"; globalThis.value = value;');
+    yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./value"; import { test } from "bun:test"; test("direct", () => {});');
+    yield* fs.writeFileString(`${root}/indirect.test.ts`, 'import { test, expect } from "bun:test"; test("indirect", () => expect(globalThis.value).toBe(1));');
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    const runner = yield* TestRunner;
+    if (runner.open) yield* runner.open(dir, false, false, 1, "bun");
+    yield* runner.baseline(dir, undefined, 15_000);
+    yield* fs.writeFileString(`${root}/value.ts`, "export const value = 2;");
+    const run = yield* runner.runRelated(dir, "value.ts", 15_000);
+    expect(run.status).toBe("failed");
+    expect(run.command).not.toContain("./direct.test.ts");
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses surviving mutants, and handles timeouts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-e2e-" }).pipe(Effect.flatMap(fs.realPath));
+    yield* fs.makeDirectory(`${root}/src`, { recursive: true });
+    yield* fs.makeDirectory(`${root}/test`, { recursive: true });
+    yield* fs.writeFileString(
+      `${root}/package.json`,
+      JSON.stringify({ name: "bun-e2e", type: "module", scripts: { test: "MC_TEST=yes bun test --pass-with-no-tests" } }),
+    );
+    yield* fs.writeFileString(`${root}/src/calc.ts`, "export const add = (a: number, b: number) => a + b;\n");
+    yield* fs.writeFileString(
+      `${root}/test/calc.test.ts`,
+      'import { expect, test } from "bun:test"; import { add } from "../src/calc.ts"; test("add", () => { expect(process.env.MC_TEST).toBe("yes"); expect(add(2, 3)).toBe(5); });\n',
+    );
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    const runner = yield* TestRunner;
+
+    if (runner.open) yield* runner.open(dir, false, false, 3, "bun");
+    const baseline = yield* runner.baseline(dir, undefined, 15_000);
+    expect(baseline.runnerMode).toBe("cold");
+    expect(baseline.unreliable).toEqual([]);
+    expect(Object.keys(baseline.testDurations ?? {})).toContain("test/calc.test.ts");
+
+    const fallback = yield* runner.runRelated(dir, "src/no-importers.ts", 15_000);
+    expect(fallback.status).toBe("passed");
+    expect(fallback.command).not.toContain("./test/calc.test.ts");
+
+    // Surviving mutant (still passes)
+    yield* fs.writeFileString(`${root}/src/calc.ts`, "export const add = (a: number, b: number) => a + b + 0;\n");
+    const missed = yield* runner.runRelated(dir, "src/calc.ts", 15_000);
+    expect(missed.status).toBe("passed");
+    expect(missed.command).toContain("./test/calc.test.ts");
+    expect(missed.testsCollected).toBe(true);
+
+    // Caught mutant (fails assertion)
+    yield* fs.writeFileString(`${root}/src/calc.ts`, "export const add = (a: number, b: number) => a - b;\n");
+    const caught = yield* runner.runRelated(dir, "src/calc.ts", 15_000);
+    expect(caught.status).toBe("failed");
+
+    // Hanging mutant (outer deadline)
+    yield* fs.writeFileString(
+      `${root}/src/calc.ts`,
+      "export const add = (_a: number, _b: number) => { while (true) {} };\n",
+    );
+    const timedOut = yield* runner.runRelated(dir, "src/calc.ts", 1_500, 500);
+    expect(timedOut.status).toBe("timedOut");
+    yield* fs.remove(`${root}/test/calc.test.ts`);
+    expect((yield* runner.runRelated(dir, "src/calc.ts", 15_000)).status).toBe("untested");
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);

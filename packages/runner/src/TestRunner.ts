@@ -14,6 +14,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { executeBunTest, readBunScript, selectBunRelatedTests, type ParsedBunTestScript } from "./BunTest.ts";
 import { openWarmRunner } from "./WarmRunner.ts";
 import { reporterSource, vitestLauncherSource, type ProbeOptions } from "./VitestHost.ts";
 import { acquireProcessTree } from "./ProcessTree.ts";
@@ -38,6 +39,25 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
   const scopes = new Map<string, Scope.Scope>();
   const openedAt = new Map<string, number>();
   const selectors = new Map<string, Effect.Success<ReturnType<typeof openWarmRunner>>>();
+  const bunScripts = new Map<string, ParsedBunTestScript>();
+  const runBun = (dir: ScratchDir, parsedScript: ParsedBunTestScript, overallMs: number, file?: string, testTimeoutMs?: number) =>
+    Effect.gen(function* () {
+      const started = yield* Clock.currentTimeMillis;
+      const targets = file === undefined ? [] : yield* selectBunRelatedTests(dir.path, file, parsedScript).pipe(
+        Effect.timeoutOrElse({ duration: Math.floor(overallMs / 4), orElse: () => Effect.succeed([]) }),
+      );
+      const elapsed = (yield* Clock.currentTimeMillis) - started;
+      const run = yield* executeBunTest({
+        dirPath: dir.path, targets, parsedScript, overallMs: Math.max(1, overallMs - elapsed),
+        isBaseline: file === undefined, testTimeoutMs, processesSince: openedAt.get(dir.path),
+        onBackstop: onBackstop(dir.path), onCommand: command => { lastCommands.set(dir.path, command); },
+      });
+      return { ...run, durationMs: elapsed + run.durationMs };
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
   let automaticMode: "pending" | "cold" | "warm" = "pending";
   let hostRestarts = 0;
   let poolResets = 0;
@@ -153,13 +173,19 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
   }, Effect.scoped);
   return TestRunner.of({
     stats: Effect.sync(() => ({ hostRestarts, poolResets })),
-    open: Effect.fn("TestRunner.open")(function* (dir: ScratchDir, cold: boolean, warm = false, mutants = 1) {
+    open: Effect.fn("TestRunner.open")(function* (dir: ScratchDir, cold: boolean, warm = false, mutants = 1, runner: "vitest" | "bun" = "vitest") {
       scopes.set(dir.path, yield* Scope.Scope);
       openedAt.set(dir.path, yield* Clock.currentTimeMillis);
       yield* Effect.addFinalizer(() => Effect.sync(() => {
+        bunScripts.delete(dir.path);
         sessions.delete(dir.path); selectors.delete(dir.path); auto.delete(dir.path); primers.delete(dir.path); scopes.delete(dir.path); backstopTotals.delete(dir.path); openedAt.delete(dir.path); lastCommands.delete(dir.path);
         if (scopes.size === 0) { baselineBudgetMs = DEFAULT_BASELINE_TIMEOUT_MS; warmDisabled = false; automaticMode = "pending"; hostRestarts = 0; poolResets = 0; warned = false; modeReason = undefined; }
       }));
+      if (runner === "bun") {
+        const script = yield* readBunScript(dir.path).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path));
+        bunScripts.set(dir.path, script);
+        return;
+      }
       if (cold) modeReason = "Explicit --cold";
       if (cold || warmDisabled || (!warm && automaticMode === "cold")) return;
       const started = yield* Clock.currentTimeMillis;
@@ -172,6 +198,8 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
     }),
     invalidate: (dir, file) => sessions.get(dir.path)?.invalidate(file) ?? Effect.void,
     selectRelated: Effect.fn("TestRunner.selectRelated")(function* (dir: ScratchDir, file: string) {
+      const script = bunScripts.get(dir.path);
+      if (script) return yield* selectBunRelatedTests(dir.path, file, script).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path));
       const session = sessions.get(dir.path);
       if (session !== undefined && !warmDisabled) return yield* session.select(file);
       let selector = selectors.get(dir.path) ?? selectors.values().next().value;
@@ -216,6 +244,15 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
     baseline: Effect.fn("TestRunner.baseline")(function* (dir: ScratchDir, tsconfig?: string, timeoutMs = DEFAULT_BASELINE_TIMEOUT_MS) {
       baselineBudgetMs = timeoutMs;
       lastCommands.delete(dir.path);
+      const script = bunScripts.get(dir.path);
+      if (script) {
+        const run = yield* runBun(dir, script, timeoutMs);
+        if (run.status === "timedOut") return yield* baselineTimedOut(timeoutMs, run.command);
+        if (run.status === "failed") return yield* new BaselineFailed({ exitCode: run.exitCode, output: run.output, command: run.command });
+        return { durationMs: run.durationMs, testCommand: run.command, unreliable: [],
+          telemetryWarnings: run.telemetryWarnings, testDurations: run.testDurations, testFileDurations: run.testFileDurations,
+          runnerModeReason: "Bun test runner (cold)", runnerMode: "cold" as const };
+      }
       const unreliable: ReadonlyArray<SelectionIssue> = yield* preflight(dir.path, tsconfig, timeoutMs, { processesSince: openedAt.get(dir.path), onBackstop: onBackstop(dir.path) }).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner), Effect.catch(error => error._tag === "TestSpawnError" && error.kind === "vitest-version" ? Effect.fail(error) : Effect.succeed([{ kind: "warning" as const, reason: `Cannot verify runner selection: ${String(error)}` }])));
       for (const issue of unreliable) yield* Console.warn(`Warning (${issue.kind}): ${issue.reason}`);
       if (unreliable.some(issue => issue.kind === "runner")) {
@@ -273,6 +310,8 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       return { runnerMode: choice, runnerModeReason: modeReason, calibration, testableMutants: mutants, hostPid: run.hostPid };
     }),
     runRelated: Effect.fn("TestRunner.runRelated")(function* (dir: ScratchDir, file: string, timeoutMs: number, testTimeoutMs?: number, reachable = false) {
+      const script = bunScripts.get(dir.path);
+      if (script) return yield* runBun(dir, script, timeoutMs, file, testTimeoutMs);
       const related = yield* execute(dir, ["related", file, "--run", "--passWithNoTests"], timeoutMs, testTimeoutMs);
       if (related.status !== "untested") return related;
       const remaining = Math.max(1, timeoutMs - related.durationMs);

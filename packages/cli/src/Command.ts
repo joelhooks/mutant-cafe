@@ -33,6 +33,7 @@ const flags = {
   include: Flag.String("file").pipe(Flag.atLeast(0), Flag.withDescription("Include source glob relative to package root; repeatable")),
   exclude: Flag.String("exclude").pipe(Flag.atLeast(0), Flag.withDescription("Exclude source glob; repeatable")),
   exportedOnly: Flag.Boolean("exported-only").pipe(Flag.withDefault(false), Flag.withDescription("Only exported binding paths, returned curried functions and Layer service methods; exclude local helpers")),
+  runner: Flag.String("runner").pipe(Flag.withDefault("vitest"), Flag.withDescription("Test runner: vitest (default) or bun (cold only)")),
   warm: Flag.Boolean("warm").pipe(Flag.withDefault(false), Flag.withDescription("Force a persistent Vitest instance instead of automatic selection")),
   cold: Flag.Boolean("cold").pipe(Flag.withDefault(false), Flag.withDescription("Start a fresh Vitest process for each test execution")),
   jobs: Flag.Int("jobs").pipe(Flag.optional, Flag.withDescription("Concurrent scratch/test workers; default 1")),
@@ -52,6 +53,8 @@ export const makeCommand = (options: {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = path.resolve(options.root);
+  if (input.runner !== "vitest" && input.runner !== "bun") return yield* new UsageError({ message: "--runner expects vitest or bun" });
+  if (input.runner === "bun" && input.warm) return yield* new UsageError({ message: "--runner bun does not support --warm" });
   if (input.cold && input.warm) return yield* new UsageError({ message: "--warm and --cold are mutually exclusive" });
   const range = Option.getOrUndefined(input.inDiffRange);
   const inDiff = Option.getOrUndefined(input.inDiff);
@@ -82,6 +85,7 @@ export const makeCommand = (options: {
     exclude: input.exclude.length > 0 ? input.exclude : fileConfig.exclude ?? [],
     functionFilter: fileConfig.functionFilter ?? [],
     ...(inDiff === undefined ? {} : { inDiff }),
+    runner: input.runner,
     cold: input.cold,
     warm: input.warm,
     jobs: Option.getOrElse(input.jobs, () => fileConfig.jobs ?? 1),

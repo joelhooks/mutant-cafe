@@ -422,6 +422,7 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
       NODE_OPTIONS: `${existing} --import=${url}`.trim(),
       ...(bun ? { BUN_OPTIONS: `${process.env.BUN_OPTIONS ?? ""} --preload=${url}`.trim() } : {}) },
     launchArgs: launchArgs(script),
+    preloadPath: script,
     addRoot: (pid: number) => { roots.add(pid); }, cleanup, reap, trace
   };
 });

@@ -58,7 +58,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
   const copying = createEffectLogic(({ input }: { input: number }) => capture(Effect.gen(function* () {
     const acquire = Effect.gen(function* () {
       const dir = yield* scratch.acquire(config.root);
-      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input);
+      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input, config.runner);
       return dir;
     }).pipe(Effect.mapError(error => error._tag === "ScratchError" ? error : new ScratchError({ operation: "warm runner", path: config.root, message: String(error) })));
     const pool = yield* Pool.make({ acquire, size: jobs }).pipe(
@@ -98,7 +98,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     // stream so oracle work overlaps native test processes. Auto preflight is
     // concurrent too, and reports rejected candidates as soon as they finish.
     const preReported = new Set<string>();
-    if (!config.cold && !config.warm && tests.calibrate) yield* Effect.forEach(pending, mutant => Effect.gen(function* () {
+    const autoVitest = config.runner !== "bun" && !config.cold && !config.warm;
+    if (autoVitest && tests.calibrate) yield* Effect.forEach(pending, mutant => Effect.gen(function* () {
       const viability = yield* source.checkViable(mutant);
       viabilityById.set(mutant.id, viability);
       if (viability.analysisFailed) { preReported.add(mutant.id); yield* input.skip(viability.analysisFailed); }
@@ -137,7 +138,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       }
     }
     const calibrate = tests.calibrate;
-    if (calibrate) {
+    if (config.runner !== "bun" && calibrate) {
       const testable = pending.filter(mutant => {
         const file = path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file;
         return viabilityById.get(mutant.id)?.viable && !unreachable.has(file) && !unreliableFor(baseline, file).length;
@@ -149,7 +150,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       baseline = { ...baseline, ...selected };
       yield* input.updateBaseline(baseline);
     }
-    if (!config.cold && !config.warm) yield* Console.warn(`Vitest auto mode: ${baseline.runnerMode ?? "cold"}; ${baseline.runnerModeReason ?? "Cold execution; no warm session"}`);
+    if (autoVitest) yield* Console.warn(`Vitest auto mode: ${baseline.runnerMode ?? "cold"}; ${baseline.runnerModeReason ?? "Cold execution; no warm session"}`);
     // Measure the original related selection once per file before applying any
     // mutant. Slow unrelated tests must not manufacture a caught never mutant.
     const neverBudgets = new Map<string, number>();

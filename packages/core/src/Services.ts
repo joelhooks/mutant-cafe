@@ -72,7 +72,7 @@ export interface TestRun {
 export class TestRunner extends Context.Service<
   TestRunner,
   {
-    readonly open?: (dir: ScratchDir, cold: boolean, warm?: boolean, mutants?: number) => Effect.Effect<void, TestSpawnError, Scope.Scope>;
+    readonly open?: (dir: ScratchDir, cold: boolean, warm?: boolean, mutants?: number, runner?: "vitest" | "bun") => Effect.Effect<void, TestSpawnError, Scope.Scope>;
     readonly invalidate?: (dir: ScratchDir, file: string) => Effect.Effect<void, TestSpawnError>;
     readonly stats?: Effect.Effect<{ readonly hostRestarts: number; readonly poolResets: number }>;
     readonly calibrate?: (dir: ScratchDir, testableMutants: number, copies: number) => Effect.Effect<Partial<Baseline>, BaselineFailed | BaselineTimedOut | TestSpawnError>;
