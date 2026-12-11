@@ -120,6 +120,31 @@ it.live("selects related bun test files via static import graph", () =>
   20_000,
 );
 
+it.live.skipIf(!hasBun)("includes indirect createRequire consumers alongside direct imports", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-require-" }).pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/value.ts`, "export const value = 1;");
+    yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./value"; import { test } from "bun:test"; test("direct", () => {});');
+    yield* fs.writeFileString(`${root}/indirect.test.ts`, [
+      'import { createRequire } from "node:module";',
+      'import { test, expect } from "bun:test";',
+      'const load = createRequire(import.meta.url);',
+      'test("indirect", () => expect(load("./value.ts").value).toBe(1));',
+    ].join("\n"));
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    const runner = yield* TestRunner;
+    if (runner.open) yield* runner.open(dir, false, false, 1, "bun");
+    yield* runner.baseline(dir, undefined, 15_000);
+    yield* fs.writeFileString(`${root}/value.ts`, "export const value = 2;");
+    const run = yield* runner.runRelated(dir, "value.ts", 15_000);
+    expect(run.status).toBe("failed");
+    expect(run.command).not.toContain("./direct.test.ts");
+    expect(run.command.some(arg => arg.startsWith("--timeout="))).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
 it.live.skipIf(!hasBun)("runs preload-dependent tests in the full suite even with a direct importer", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -191,6 +216,7 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
     );
     const timedOut = yield* runner.runRelated(dir, "src/calc.ts", 1_500, 500);
     expect(timedOut.status).toBe("timedOut");
+    expect(timedOut.command).toContain("--timeout=500");
     yield* fs.remove(`${root}/test/calc.test.ts`);
     expect((yield* runner.runRelated(dir, "src/calc.ts", 15_000)).status).toBe("untested");
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),

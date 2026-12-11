@@ -232,7 +232,7 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
           if (!config || /"(?:paths|baseUrl|extends)"/.test(config)) return false;
         } else if (SOURCE_FILE_PATTERN.test(name)) {
           const text = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => undefined));
-          if (text === undefined || /\b(?:mock|require)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(text)) return false;
+          if (text === undefined || /\b(?:mock|require|createRequire)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(text)) return false;
           sources.set(full, text);
         }
       }
@@ -250,7 +250,9 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
     const dir = path.dirname(file);
     for (const match of text.matchAll(/\b(?:from|import)\s*["']([^"']+)["']/g)) {
       const specifier = match[1]!;
-      if (specifier === "bun:test" || specifier.startsWith("node:")) continue;
+      if (specifier === "bun:test") continue;
+      // node:module can load arbitrary local files, including via aliased createRequire.
+      if (specifier.startsWith("node:") && specifier !== "node:module") continue;
       if (!specifier.startsWith(".")) return [];
       const base = path.resolve(dir, specifier);
       const candidates = [base, ...extensions.flatMap(ext => [base + ext, path.join(base, "index" + ext)])];
@@ -310,13 +312,15 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   );
   const junitPath = path.join(reportDir, "junit.xml");
 
+  // Match cold Vitest's default while keeping the clean baseline and EffectNever budgets.
+  const testTimeoutMs = options.testTimeoutMs ?? (options.isBaseline ? undefined : Math.max(1, Math.floor(options.overallMs / 2)));
   const bunArgs = [
     ...options.parsedScript.preArgs,
     "--pass-with-no-tests",
     "--bail=1",
     "--reporter=junit",
     `--reporter-outfile=${junitPath}`,
-    ...(options.testTimeoutMs === undefined ? [] : [`--timeout=${options.testTimeoutMs}`]),
+    ...(testTimeoutMs === undefined ? [] : [`--timeout=${testTimeoutMs}`]),
     ...options.parsedScript.args,
     ...options.targets,
   ];
