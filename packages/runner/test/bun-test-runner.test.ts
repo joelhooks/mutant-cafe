@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous path join for Bun executable availability gate.
 import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
+import { beforeEach } from "vitest";
 import { TestRunner } from "@mutant-cafe/core";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
@@ -10,6 +11,13 @@ import * as FileSystem from "effect/FileSystem";
 import { parseBunJunit, parseBunTestScript, selectBunRelatedTests } from "../src/BunTest.ts";
 import { preflight } from "../src/Preflight.ts";
 import { TestRunnerLive } from "../src/TestRunner.ts";
+
+// The Vitest host injects its own warning preload, which forces full-suite selection.
+beforeEach(() => {
+  const argv = process.execArgv;
+  process.execArgv = [];
+  return () => { process.execArgv = argv; };
+});
 
 const hasBun = (() => {
   if (process.versions.bun !== undefined) return true;
@@ -40,6 +48,7 @@ it("parses bun test script flags while stripping runner-controlled flags", () =>
     ),
   ).toEqual({
     env: { NODE_ENV: "test", FOO: "bar" },
+    baselineTimeout: "3000",
     preArgs: ["--env-file=.env.test"],
     args: ["--preload", "./setup.ts", "--concurrent", "test/unit"],
   });
@@ -106,6 +115,13 @@ it.live("selects related bun test files via static import graph", () =>
     expect(yield* selectBunRelatedTests(root, "src/side-effect.ts")).toEqual(["./test/side-effect.test.ts"]);
     expect(yield* selectBunRelatedTests(root, "src/unrelated.ts")).toEqual(["./test/unrelated.test.ts"]);
     expect(yield* selectBunRelatedTests(root, "src/a.ts", parseBunTestScript("bun test --preload ./setup.ts"))).toEqual([]);
+    yield* fs.makeDirectory(`${root}/lib`);
+    yield* fs.writeFileString(`${root}/lib/index.ts`, "export const fallback = 1;");
+    yield* fs.writeFileString(`${root}/lib/package.json`, '{"main":"../src/a.ts"}');
+    yield* fs.writeFileString(`${root}/test/package.test.ts`, 'import "../lib";');
+    expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual([]);
+    yield* fs.remove(`${root}/lib`, { recursive: true });
+    yield* fs.remove(`${root}/test/package.test.ts`);
     for (const [file, text] of [
       ["test/other.test.ts", 'import { a } from "@/a"'],
       ["test/other.test.ts", 'mock.module("../src/a", () => ({}))'],
@@ -149,7 +165,8 @@ it.live.skipIf(!hasBun)("runs preload-dependent tests in the full suite even wit
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "bun-preload-" }).pipe(Effect.flatMap(fs.realPath));
-    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test --preload ./setup.ts" } }));
+    process.execArgv = ["--conditions=source", "--preload", `${root}/setup.ts`];
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test" } }));
     yield* fs.writeFileString(`${root}/value.ts`, "export const value = 1;");
     yield* fs.writeFileString(`${root}/setup.ts`, 'import { value } from "./value"; globalThis.value = value;');
     yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./value"; import { test } from "bun:test"; test("direct", () => {});');
@@ -157,7 +174,9 @@ it.live.skipIf(!hasBun)("runs preload-dependent tests in the full suite even wit
     const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
     const runner = yield* TestRunner;
     if (runner.open) yield* runner.open(dir, false, false, 1, "bun");
-    yield* runner.baseline(dir, undefined, 15_000);
+    const baseline = yield* runner.baseline(dir, undefined, 15_000);
+    expect(baseline.testCommand).toContain("--conditions=source");
+    expect(baseline.testCommand).toContain(`--preload=${root}/setup.ts`);
     yield* fs.writeFileString(`${root}/value.ts`, "export const value = 2;");
     const run = yield* runner.runRelated(dir, "value.ts", 15_000);
     expect(run.status).toBe("failed");
@@ -174,7 +193,7 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
     yield* fs.makeDirectory(`${root}/test`, { recursive: true });
     yield* fs.writeFileString(
       `${root}/package.json`,
-      JSON.stringify({ name: "bun-e2e", type: "module", scripts: { test: "MC_TEST=yes bun test --pass-with-no-tests" } }),
+      JSON.stringify({ name: "bun-e2e", type: "module", scripts: { test: "MC_TEST=yes bun test --timeout=10000 --pass-with-no-tests" } }),
     );
     yield* fs.writeFileString(`${root}/src/calc.ts`, "export const add = (a: number, b: number) => a + b;\n");
     yield* fs.writeFileString(
@@ -186,6 +205,7 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
 
     if (runner.open) yield* runner.open(dir, false, false, 3, "bun");
     const baseline = yield* runner.baseline(dir, undefined, 15_000);
+    expect(baseline.testCommand).toContain("--timeout=10000");
     expect(baseline.testCommand[1]).toBe("test");
     expect(baseline.runnerMode).toBe("cold");
     expect(baseline.unreliable).toEqual([]);
@@ -217,6 +237,8 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
     const timedOut = yield* runner.runRelated(dir, "src/calc.ts", 1_500, 500);
     expect(timedOut.status).toBe("timedOut");
     expect(timedOut.command).toContain("--timeout=500");
+    yield* fs.writeFileString(`${root}/test/calc.test.ts`, 'import { test } from "bun:test"; test.skip("skip", () => {});');
+    expect((yield* runner.runRelated(dir, "src/calc.ts", 15_000)).status).toBe("untested");
     yield* fs.remove(`${root}/test/calc.test.ts`);
     expect((yield* runner.runRelated(dir, "src/calc.ts", 15_000)).status).toBe("untested");
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),

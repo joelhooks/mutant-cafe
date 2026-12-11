@@ -7,6 +7,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { runtimeArgs } from "./RuntimeArgs.ts";
 import { acquireProcessTree } from "./ProcessTree.ts";
 
 const TEST_FILE_PATTERN = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
@@ -51,6 +52,7 @@ function tokenize(input: string): Array<string> {
 
 export interface ParsedBunTestScript {
   readonly env: Readonly<Record<string, string>>;
+  readonly baselineTimeout?: string;
   readonly preArgs: ReadonlyArray<string>;
   readonly args: ReadonlyArray<string>;
 }
@@ -76,18 +78,20 @@ export function parseBunTestScript(script?: string): ParsedBunTestScript {
     if (["--preload", "-r", "--env-file", "--config", "-c"].includes(flag) && i < tokens.length) preArgs.push(tokens[i++]!);
   }
   if (tokens[i++] !== "test") return empty;
+  let baselineTimeout: string | undefined;
   const args: string[] = [];
   while (i < tokens.length) {
     const token = tokens[i++]!;
     const flag = token.split("=")[0]!;
     if (CONTROLLED_FLAGS_NO_VALUE.has(flag)) continue;
     if (CONTROLLED_FLAGS_WITH_VALUE.has(flag)) {
-      if (token === flag && !tokens[i]?.startsWith("-")) i++;
+      const value = token === flag ? (tokens[i]?.startsWith("-") ? undefined : tokens[i++]) : token.slice(flag.length + 1);
+      if (flag === "--timeout" && value !== undefined) baselineTimeout = value;
       continue;
     }
     args.push(token);
   }
-  return { env, preArgs, args };
+  return { env, preArgs, args, ...(baselineTimeout === undefined ? {} : { baselineTimeout }) };
 }
 
 function parseJsonSafe(raw: string): Record<string, unknown> | undefined {
@@ -111,7 +115,9 @@ export const readBunScript = Effect.fn("BunTest.readScript")(function* (root: st
   if ([...parsed.preArgs, ...parsed.args].some(arg => /^--cwd(?:=|$)|(?:^|=)\/|(?:^|[=/])\.\.(?:\/|$)/.test(arg))) {
     return yield* new TestSpawnError({ command: ["bun", "test"], message: "Use package-relative bun test paths inside the scratch copy" });
   }
-  return parsed;
+  // Normalize preloads for the child runtime, even when Node launched the CLI.
+  const inherited = runtimeArgs(process.execArgv, process.cwd(), true);
+  return { ...parsed, preArgs: [...inherited.args, ...parsed.preArgs] };
 });
 
 export const resolveBunExecutable = Effect.fn("BunTest.resolveBunExecutable")(function* () {
@@ -134,6 +140,7 @@ export const resolveBunExecutable = Effect.fn("BunTest.resolveBunExecutable")(fu
 
 export interface ParsedJunit {
   readonly tests: number;
+  readonly skipped: number;
   readonly failures: number;
   readonly errors: number;
   readonly testFiles: ReadonlyArray<string>;
@@ -150,6 +157,7 @@ export function parseBunJunit(xml: string): ParsedJunit {
   const rootMatch = /<testsuites\b([^>]*)>/.exec(xml);
   const rootAttrs = rootMatch?.[1] ?? "";
   const tests = Number(readAttr(rootAttrs, "tests") ?? 0) || 0;
+  const skipped = Number(readAttr(rootAttrs, "skipped") ?? 0) || 0;
   const failures = Number(readAttr(rootAttrs, "failures") ?? 0) || 0;
   const errors = Number(readAttr(rootAttrs, "errors") ?? 0) || 0;
 
@@ -184,6 +192,7 @@ export function parseBunJunit(xml: string): ParsedJunit {
 
   return {
     tests,
+    skipped,
     failures,
     errors,
     testFiles: [...testFilesSet],
@@ -194,7 +203,7 @@ export function parseBunJunit(xml: string): ParsedJunit {
 
 function outputShowsCollectedTests(output: string): boolean {
   return /(?:^|\n)\s*(?:✓|✗|\(pass\)|\(fail\))/.test(output)
-    || /\bRan [1-9]\d* tests? across \d+ files?\b/.test(output);
+    || /(?:^|\n)\s*[1-9]\d* (?:pass|fail)\b/.test(output);
 }
 
 /**
@@ -225,7 +234,7 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
         if (!stat || stat.type === "SymbolicLink") return false;
         if (stat.type === "Directory") {
           if (!(yield* walk(full))) return false;
-        } else if (name === "bunfig.toml") {
+        } else if (name === "bunfig.toml" || (name === "package.json" && dir !== resolvedRoot)) {
           return false;
         } else if (/^(?:ts|js)config.*\.json$/.test(name)) {
           const config = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => undefined));
@@ -313,7 +322,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   const junitPath = path.join(reportDir, "junit.xml");
 
   // Match cold Vitest's default while keeping the clean baseline and EffectNever budgets.
-  const testTimeoutMs = options.testTimeoutMs ?? (options.isBaseline ? undefined : Math.max(1, Math.floor(options.overallMs / 2)));
+  const testTimeoutMs = options.testTimeoutMs ?? (options.isBaseline ? options.parsedScript.baselineTimeout : Math.max(1, Math.floor(options.overallMs / 2)));
   const bunArgs = [
     ...options.parsedScript.preArgs,
     "--pass-with-no-tests",
@@ -392,7 +401,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   const parsed = junitXml ? parseBunJunit(junitXml) : undefined;
 
   const testsCollected = parsed !== undefined
-    ? parsed.tests > 0
+    ? parsed.tests > parsed.skipped
     : outputShowsCollectedTests(output);
 
   const status = rawStatus === "timedOut"
