@@ -23,7 +23,7 @@ const vitestScript = !script || /(?:^|[\s/])vitest(?=\s|$|[;&|])/.test(script);
 const delegated = script && /(?:\bturbo\s+(?:run\s+)?test\b|\bpnpm\s+(?:-r|--recursive|--filter\s+\S+)\s+(?:run\s+)?test\b)/.test(script);
 const otherRunner = script && /(?:^|&&\s*|;\s*)(?:(?:pnpm\s+exec|npx)\s+)?(?:node\s+(?:\S+\s+)*--test(?=\s|$)|(?:jest|mocha|ava|tap)(?=\s|$)|bun\s+test(?=\s|$))/.test(script);
 if (otherRunner) {
-  issues.push({ kind: "runner", reason: 'package.json scripts.test = ' + JSON.stringify(script) + '; mutant.cafe only runs Vitest' });
+  issues.push({ kind: "runner", reason: 'package.json scripts.test = ' + JSON.stringify(script) + '; the default runner is Vitest. For bun test, use --runner bun' });
 } else {
   if (!vitestScript) issues.push({ kind: "warning", reason: 'package.json scripts.test = ' + JSON.stringify(script) + (delegated ? '; delegated test runner: Vitest selection is unverified' : '; unknown test wrapper: Vitest selection is unverified') });
   // Resolve from the adopter's package, not mutant.cafe's bundled dependencies.

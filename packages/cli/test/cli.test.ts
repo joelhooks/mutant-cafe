@@ -419,6 +419,20 @@ it.effect("malformed diffs exit 6 without running tests or creating reports", ()
   expect(yield* fs.exists(`${root}/mutants.out`)).toBe(false);
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
 
+it.effect("defaults to Vitest and only opts into cold Bun explicitly", () => Effect.gen(function* () {
+  const root = yield* project;
+  const runners: Array<string | undefined> = [];
+  const run: Run = (config, mutants) => Effect.sync(() => {
+    runners.push(config.runner);
+    return report(root, mutants);
+  });
+  yield* invoke(root, [], [mutant()], run);
+  yield* invoke(root, ["--runner", "bun"], [mutant()], run);
+  expect(yield* invoke(root, ["--runner", "bun", "--warm"], [mutant()], run)).toBe(1);
+  expect(yield* invoke(root, ["--runner", "unknown"], [mutant()], run)).toBe(1);
+  expect(runners).toEqual(["vitest", "bun"]);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
 it.effect("forced modes reach the runner, default is auto, and conflicts are rejected", () => Effect.gen(function* () {
   const root = yield* project;
   const modes: Array<{ cold: boolean; warm: boolean }> = [];
