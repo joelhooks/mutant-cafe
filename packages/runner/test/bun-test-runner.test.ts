@@ -161,10 +161,13 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
 
     if (runner.open) yield* runner.open(dir, false, false, 3, "bun");
     const baseline = yield* runner.baseline(dir, undefined, 15_000);
+    expect(baseline.testCommand[1]).toBe("test");
     expect(baseline.runnerMode).toBe("cold");
     expect(baseline.unreliable).toEqual([]);
     expect(Object.keys(baseline.testDurations ?? {})).toContain("test/calc.test.ts");
 
+    // A leading global flag would dispatch this script instead of the native test subcommand.
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "exit 42" } }));
     const fallback = yield* runner.runRelated(dir, "src/no-importers.ts", 15_000);
     expect(fallback.status).toBe("passed");
     expect(fallback.command).not.toContain("./test/calc.test.ts");

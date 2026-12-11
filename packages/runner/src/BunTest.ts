@@ -312,7 +312,6 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
 
   const bunArgs = [
     ...options.parsedScript.preArgs,
-    "test",
     "--pass-with-no-tests",
     "--bail=1",
     "--reporter=junit",
@@ -333,10 +332,11 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     options.processesSince,
   ).pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
-    Effect.mapError((error) => new TestSpawnError({ command: [bunBin, ...bunArgs], message: error.message })),
+    Effect.mapError((error) => new TestSpawnError({ command: [bunBin, "test", ...bunArgs], message: error.message })),
   );
 
-  const command = [bunBin, "--preload", owned.preloadPath, ...bunArgs];
+  // A global preload before "test" can make Bun dispatch scripts.test instead.
+  const command = [bunBin, "test", "--preload", owned.preloadPath, ...bunArgs];
   const chunks: Array<string> = [];
   let exitCode = 1;
 
