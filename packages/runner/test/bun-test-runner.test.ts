@@ -198,6 +198,8 @@ it.live("selects related bun test files via static import graph", () =>
       'export type T = number;\nimport { a } from "../src/a.ts"',
       'const url = "http://example.test/*"; import { a } from "../src/a.ts"; // */',
       'const re = /\\/\\/[/]/; import { a } from "../src/a.ts"',
+      'let i = 0; const half = i++ / 2; import { a } from "../src/a.ts"; const q = half / 2;',
+      'let i = 0; const half = i-- / 2; import { a } from "../src/a.ts"; const q = half / 2;',
       'const half = 4 / 2; import { a } from "../src/a.ts"; const quarter = half / 2;',
       'const t = `${`/*`}`; import { a } from "../src/a.ts"; // */',
       '#!/usr/bin/env bun\nimport { a } from "../src/a.ts"',
@@ -205,6 +207,12 @@ it.live("selects related bun test files via static import graph", () =>
       yield* fs.writeFileString(`${root}/test/other.test.ts`, text);
       expect(yield* selectBunRelatedTests(root, "src/a.ts"), text).toEqual(["./test/b.test.ts", "./test/other.test.ts"]);
       yield* fs.remove(`${root}/test/other.test.ts`);
+    }
+    for (const ext of ["tsx", "jsx"]) {
+      const banner = `${root}/src/Banner.${ext}`;
+      yield* fs.writeFileString(banner, "export const Banner = () => <p>Don't panic</p>;");
+      expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts"]);
+      yield* fs.remove(banner);
     }
     // Type-only and commented-out imports never load the module at runtime,
     // even when their specifier would otherwise force a full-suite fallback.
@@ -477,11 +485,16 @@ it.live.skipIf(!hasBun)("keeps a finished Bun verdict when post-exit cleanup out
     expect(baseline.durationMs).toBeGreaterThanOrEqual(2_000);
 
     // Hangs still time out, and their cleanup finishes before the result returns.
-    yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; test("hang", () => { while (true) {} });');
+    yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; import { writeFileSync } from "node:fs"; test("hang", () => { writeFileSync("hung.pid", String(process.pid)); while (true) {} });');
     const hung = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript("bun test"), overallMs: 1_500, testTimeoutMs: 60_000, isBaseline: false });
     expect(hung.status).toBe("timedOut");
     expect(hung.exitCode).toBe(124);
     expect(hung.output).toContain("Bun test timed out after 1500ms");
+    const pid = Number(yield* fs.readFileString(`${root}/hung.pid`));
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: "ESRCH" }));
+    const failure = yield* runner.baseline(dir, undefined, 1_500).pipe(Effect.flip);
+    expect(failure._tag).toBe("BaselineTimedOut");
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
   40_000,
 );

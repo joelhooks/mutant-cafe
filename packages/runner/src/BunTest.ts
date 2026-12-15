@@ -320,7 +320,7 @@ const REGEX_KEYWORDS = new Set([
 
 // Hide comments and literal text from the import scanner. Preserve module
 // specifiers and the executable expressions inside template literals.
-function moduleSource(text: string): string | undefined {
+function moduleSource(text: string, jsx: boolean): string | undefined {
   const out = text.split("");
   const blank = (from: number, to: number) => {
     for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";
@@ -346,10 +346,15 @@ function moduleSource(text: string): string | undefined {
     } else if (ch === "'" || ch === '"') {
       let j = i + 1;
       for (; j < text.length && text[j] !== ch; j++) {
-        if (text[j] === "\n") return undefined;
+        if (text[j] === "\n") break;
         if (text[j] === "\\") j++;
       }
-      if (j >= text.length) return undefined;
+      if (text[j] !== ch) {
+        // An apostrophe in JSX prose (e.g. Don't) need not close a string.
+        if (!jsx || ch !== "'" || !/\w/.test(text[i - 1] ?? "") || prev === "from" || prev === "import") return undefined;
+        i++;
+        continue;
+      }
       if (prev !== "from" && prev !== "import") blank(i + 1, j);
       i = j + 1;
       prev = "\"";
@@ -369,6 +374,10 @@ function moduleSource(text: string): string | undefined {
         i = j + 2;
         prev = "{";
       }
+    } else if ((ch === "+" || ch === "-") && text[i + 1] === ch) {
+      // A slash after a postfix increment or decrement denotes division.
+      prev = ch + ch;
+      i += 2;
     } else if (/\s/.test(ch)) {
       i++;
     } else if (/[\w$]/.test(ch)) {
@@ -420,14 +429,19 @@ function isTypeOnlyClause(clause: string): boolean {
 const MODULE_CLAUSE = /\b(?:import|export)\s+((?:(?!\b(?:import|export)\b)[^;"'\x60])*?)\bfrom\s*(["'])([^"']*)\2/g;
 const MODULE_SPECIFIER = /\b(?:from|import)\s*(["'])([^"']+)\1/g;
 
+// Both patterns end at the closing quote of the module specifier.
+function specifierStart(match: RegExpExecArray, specifier: string): number {
+  return match.index + match[0].length - specifier.length - 2;
+}
+
 function runtimeSpecifiers(code: string): Array<string> {
   const typeOnly = new Set<number>();
   for (const match of code.matchAll(MODULE_CLAUSE)) {
-    if (isTypeOnlyClause(match[1]!)) typeOnly.add(match.index + match[0].length - match[3]!.length - 2);
+    if (isTypeOnlyClause(match[1]!)) typeOnly.add(specifierStart(match, match[3]!));
   }
   const specifiers: Array<string> = [];
   for (const match of code.matchAll(MODULE_SPECIFIER)) {
-    if (!typeOnly.has(match.index + match[0].length - match[2]!.length - 2)) specifiers.push(match[2]!);
+    if (!typeOnly.has(specifierStart(match, match[2]!))) specifiers.push(match[2]!);
   }
   return specifiers;
 }
@@ -468,7 +482,7 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
         } else if (SOURCE_FILE_PATTERN.test(name)) {
           const text = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => undefined));
           if (text === undefined) return false;
-          const code = moduleSource(text);
+          const code = moduleSource(text, /\.[jt]sx$/.test(name));
           if (code === undefined) return false;
           if (/\b(?:mock|require|createRequire|globalThis|global|window)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(code)) return false;
           sources.set(full, runtimeSpecifiers(code));
