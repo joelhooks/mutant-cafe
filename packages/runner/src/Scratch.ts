@@ -35,7 +35,33 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
     });
   }));
 
-  const discover = Effect.fn("Scratch.discover")(function* (root: string) {
+  // Top-level directories named by a package's entry fields, or undefined
+  // when package.json cannot be decoded.
+  const PackageEntries = Schema.fromJsonString(Schema.Struct({
+    exports: Schema.optional(Schema.Unknown), imports: Schema.optional(Schema.Unknown),
+    main: Schema.optional(Schema.String), module: Schema.optional(Schema.String), types: Schema.optional(Schema.String)
+  }));
+  const targets = (entry: unknown): ReadonlyArray<string> => typeof entry === "string" ? [entry]
+    : Array.isArray(entry) ? entry.flatMap(targets)
+    : entry !== null && typeof entry === "object" ? Object.values(entry).flatMap(targets) : [];
+  const entryRoots = (file: string) => Effect.gen(function* () {
+    const decoded = yield* Schema.decodeEffect(PackageEntries)(yield* fs.readFileString(file)).pipe(Effect.result);
+    if (decoded._tag === "Failure") return undefined;
+    const pkg = decoded.success;
+    const root = path.dirname(file);
+    const entries = [...targets(pkg.exports), ...targets(pkg.imports)].filter(entry => entry.startsWith("./"));
+    entries.push(...[pkg.main, pkg.module, pkg.types].filter((entry): entry is string => entry !== undefined));
+    const roots = new Set<string>();
+    for (const entry of entries) {
+      const relative = path.relative(root, path.resolve(root, entry));
+      if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+      const first = relative.split(path.sep)[0]!;
+      if (!["node_modules", ".git"].includes(first)) roots.add(first);
+    }
+    return [...roots];
+  });
+
+  const discover = Effect.fn("Scratch.discover")(function* (root: string, keep: ReadonlyArray<string>) {
       let source = path.resolve(root);
       // Preserve workspace-relative tsconfig extends and local package imports.
       // Vitest still runs in the requested package, not at the workspace root.
@@ -90,8 +116,12 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
         selected = new Set(files.output.split("\0").filter(Boolean).map(file => path.resolve(copyRoot, file)));
         const ignored = yield* git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], copyRoot);
         if (ignored.code !== 0) return yield* new ScratchError({ operation: "git ls-files", path: source, message: `Git exited ${ignored.code}` });
-        // Keep ignored environment, build and generated files. Only prune
-        // independent ignored checkouts/dependency trees, never their contents.
+        // Ignored paths are not copied: one ignored state tree (for example
+        // .alchemy) can be gigabytes, and every job holds its own copy in the
+        // RAM-backed tmpdir. Independent ignored checkouts/dependency trees
+        // are linked back without traversal; ignored .env* files are kept
+        // because Vite and Vitest load them; package entry trees and the
+        // mutated files are added below.
         const independent = (dir: string): Effect.Effect<boolean, PlatformError.PlatformError> => Effect.gen(function* () {
           if ((yield* fs.exists(path.join(dir, ".git"))) || (yield* fs.exists(path.join(dir, "node_modules")))) return true;
           for (const name of yield* fs.readDirectory(dir)) {
@@ -116,37 +146,30 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
             if (info.failure.reason._tag === "PermissionDenied") { yield* pruneUnreadable(target); continue; }
             return yield* info.failure;
           }
-          if (info.success.type !== "Directory") { selected.add(target); continue; }
+          if (info.success.type !== "Directory") {
+            if (path.basename(target).startsWith(".env")) selected.add(target);
+            continue;
+          }
           if (yield* independent(target)) linked.add(target);
-          else selected.add(target);
+        }
+        // The files under mutation must exist in scratch even when ignored.
+        for (const file of keep) {
+          const target = path.resolve(source, file);
+          const relative = path.relative(copyRoot, target);
+          if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+          if (yield* fs.exists(target)) selected.add(target);
         }
         // Ignored does not mean unused: a workspace dependency may export
         // prebuilt output. Preserve each declared entry's top-level tree so
         // relative imports and wildcard/conditional exports stay loadable.
-        const PackageEntries = Schema.fromJsonString(Schema.Struct({
-          exports: Schema.optional(Schema.Unknown), imports: Schema.optional(Schema.Unknown),
-          main: Schema.optional(Schema.String), module: Schema.optional(Schema.String), types: Schema.optional(Schema.String)
-        }));
-        const targets = (entry: unknown): ReadonlyArray<string> => typeof entry === "string" ? [entry]
-          : Array.isArray(entry) ? entry.flatMap(targets)
-          : entry !== null && typeof entry === "object" ? Object.values(entry).flatMap(targets) : [];
         for (const file of [...selected]) {
           if (path.basename(file) !== "package.json" || !(yield* fs.exists(file))) continue;
-          const decoded = yield* Schema.decodeEffect(PackageEntries)(yield* fs.readFileString(file)).pipe(Effect.result);
-          if (decoded._tag === "Failure") {
+          const roots = yield* entryRoots(file);
+          if (roots === undefined) {
             yield* Console.warn(`Warning: cannot inspect package entry points for scratch copying: ${file}`);
             continue;
           }
-          const pkg = decoded.success;
-          const root = path.dirname(file);
-          const entries = [...targets(pkg.exports), ...targets(pkg.imports)].filter(entry => entry.startsWith("./"));
-          entries.push(...[pkg.main, pkg.module, pkg.types].filter((entry): entry is string => entry !== undefined));
-          for (const entry of entries) {
-            const relative = path.relative(root, path.resolve(root, entry));
-            if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-            const first = relative.split(path.sep)[0]!;
-            if (!["node_modules", ".git"].includes(first)) selected.add(path.join(root, first));
-          }
+          for (const first of roots) selected.add(path.join(path.dirname(file), first));
         }
         directories = new Set([copyRoot]);
         for (const file of [...selected, ...linked]) {
@@ -166,12 +189,12 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
       const linkedRoots = () => [...linked].filter(root => !selected?.has(root) && !unreadable.has(root)).map(root => path.relative(source, root))
         .filter(root => root !== ".." && !root.startsWith(`..${path.sep}`) && !path.isAbsolute(root));
       return { source, copyRoot, selected, directories, linked, unreadable, ignoredRoots, pruneUnreadable, linkedRoots };
-  }, (effect, root) => effect.pipe(Effect.mapError(error => failure("discover", root, error))));
+  }, (effect, root, _keep) => effect.pipe(Effect.mapError(error => failure("discover", root, error))));
 
   return Scratch.of({
-    inspect: Effect.fn("Scratch.inspect")(function* (root: string) { return (yield* discover(root)).linkedRoots(); }),
-    acquire: Effect.fn("Scratch.acquire")(function* (root: string) {
-      const plan = yield* discover(root);
+    inspect: Effect.fn("Scratch.inspect")(function* (root: string) { return (yield* discover(root, [])).linkedRoots(); }),
+    acquire: Effect.fn("Scratch.acquire")(function* (root: string, keep?: ReadonlyArray<string>) {
+      const plan = yield* discover(root, keep ?? []);
       const { source, copyRoot, selected, directories, linked, unreadable, ignoredRoots, pruneUnreadable } = plan;
       // Only failures of source-side reads may be skipped. Node's adapter uses
       // the first argument as the error path even for copyFile/symlink writes.
@@ -184,6 +207,11 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
           Effect.mapError((error) => failure("create", source, error))),
         (dir) => fs.remove(dir, { recursive: true, force: true }).pipe(Effect.interruptible, Effect.timeout(30_000), Effect.catch(error => Console.warn(`Warning: scratch removal did not complete within its cleanup budget: ${error.message}`, { path: dir })))
       );
+      const copied = { files: 0, bytes: 0 };
+      const skipped = [".git", "mutants.out", ".agent_sources", ".agent-sources", ".brain", ".pi", ".rift"];
+      // Outside Git there is no ignore list; skip common build and state
+      // trees unless the sibling package.json names one as an entry.
+      const buildTrees = [".alchemy", "dist", ".turbo", "coverage"];
       // Materialize editable source symlinks. Dependencies and pruned trees
       // remain linked; target() rejects writes through links out of scratch.
       const copy = (from: string, to: string, ancestors: ReadonlyArray<string>, filter = true, ignored = false): Effect.Effect<void, ScratchError> =>
@@ -201,7 +229,12 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
             yield* fs.makeDirectory(to, { recursive: true });
             const entries = yield* fs.readDirectory(from);
             for (const entry of entries) {
-              if ([".git", "mutants.out", ".agent_sources", ".agent-sources", ".brain", ".pi", ".rift"].includes(entry)) continue;
+              if (skipped.includes(entry)) continue;
+              if (selected === undefined && buildTrees.includes(entry)) {
+                const manifest = path.join(from, "package.json");
+                const roots = (yield* fs.exists(manifest)) ? yield* entryRoots(manifest) : undefined;
+                if (!roots?.includes(entry)) continue;
+              }
               const src = path.join(from, entry);
               const dest = path.join(to, entry);
               // Never descend into ignored trees just to discover dependency folders.
@@ -239,6 +272,8 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
           } else if (info.type === "File") {
             if (ignored || ignoredRoots.has(from)) yield* fs.access(from, { readable: true });
             yield* fs.copyFile(from, to);
+            copied.files++;
+            copied.bytes += Number(info.size);
           }
         }).pipe(skipVanished(from, to), skipUnreadable(from, to, ignored || ignoredRoots.has(from)), Effect.mapError((error) => failure("copy", from, error)));
       yield* copy(copyRoot, temp, []);
@@ -268,6 +303,7 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
       const dir: ScratchDir = {
         path: packageRoot,
         linkedRoots: plan.linkedRoots(),
+        copied,
         apply: Effect.fn("Scratch.apply")(function* (mutant: Mutant) {
           const location = yield* target(mutant);
           const bytes = yield* fs.readFile(location);
@@ -296,6 +332,6 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
         }, (effect, mutant) => effect.pipe(Effect.mapError((error) => failure("revert", mutant.file, error))))
       };
       return dir;
-    }, (effect, root) => effect.pipe(Effect.mapError((error) => error._tag === "ScratchError" ? error : failure("acquire", root, error))))
+    }, (effect, root, _keep) => effect.pipe(Effect.mapError((error) => error._tag === "ScratchError" ? error : failure("acquire", root, error))))
   });
 }));

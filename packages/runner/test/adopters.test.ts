@@ -72,7 +72,7 @@ for (const separate of [false, true]) it.live(`copies the Git file set and packa
   expect(yield* fs.realPath(`${copied.path}/node_modules/library`)).toBe(copied.path);
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
 
-it.live("preserves ignored workspace exports, generated files and environment without traversing independent checkouts", () => Effect.gen(function* () {
+it.live("preserves declared ignored workspace exports and environment, drops other ignored files, without traversing independent checkouts", () => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const { root, consumer, library, artifacts } = yield* builtWorkspace(true);
   const visited: string[] = [];
@@ -87,6 +87,7 @@ it.live("preserves ignored workspace exports, generated files and environment wi
   expect(copiedLibrary).toBe(yield* fs.realPath(`${copied.path}/../library`));
   for (const [file, text] of Object.entries(artifacts)) expect(yield* fs.readFileString(`${copiedLibrary}/${file}`), file).toBe(text);
   expect(yield* fs.readFileString(`${copied.path}/.env.test`)).toBe("VITE_FIXTURE_VALUE=present\n");
+  expect(yield* fs.exists(`${copiedLibrary}/private-generated`)).toBe(false);
   expect((yield* fs.lstat(`${copied.path}/../../.vendor`)).type).toBe("SymbolicLink");
   expect(yield* fs.realPath(`${copiedLibrary}/dist`)).not.toBe(`${library}/dist`);
   yield* fs.writeFileString(`${copiedLibrary}/dist/index.js`, "scratch only");

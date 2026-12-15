@@ -1,0 +1,112 @@
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { MutantSource, Reporter, Scratch, type Mutant, type RunConfig } from "@mutant-cafe/core";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import { runMutants, ScratchLive, TestRunnerLive } from "../src/index.ts";
+
+// Scratch copies are per job and land in the RAM-backed tmpdir, so ignored
+// state trees (an .alchemy directory held 12 GB) must never be copied.
+const tenMegabytes = new Uint8Array(10 * 1024 * 1024);
+
+const git = (root: string, args: ReadonlyArray<string>) => Effect.scoped(Effect.gen(function* () {
+  const child = yield* ChildProcess.make("git", ["-C", root, ...args], { stdin: "ignore" });
+  const [code] = yield* Effect.all([child.exitCode, child.stdout.pipe(Stream.runDrain), child.stderr.pipe(Stream.runDrain)], { concurrency: "unbounded" });
+  expect(Number(code)).toBe(0);
+}));
+
+it.live("copies tracked and untracked non-ignored files, leaves ignored files behind and keeps named mutation files", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "tracked-copy-" }));
+  yield* git(root, ["init", "--quiet"]);
+  yield* fs.makeDirectory(`${root}/src`, { recursive: true });
+  yield* fs.makeDirectory(`${root}/.alchemy/app`, { recursive: true });
+  yield* fs.makeDirectory(`${root}/build`, { recursive: true });
+  yield* fs.writeFileString(`${root}/.gitignore`, ".alchemy/\nbuild/\nsrc/generated.ts\n");
+  yield* fs.writeFileString(`${root}/src/tracked.ts`, "export const tracked = 1;");
+  yield* git(root, ["add", ".gitignore", "src/tracked.ts"]);
+  yield* fs.writeFileString(`${root}/src/untracked.ts`, "export const untracked = 2;");
+  yield* fs.writeFile(`${root}/.alchemy/app/state.bin`, tenMegabytes);
+  yield* fs.writeFileString(`${root}/build/out.js`, "export const built = 3;");
+  yield* fs.writeFileString(`${root}/src/generated.ts`, "export const generated = 4;");
+  const scratch = yield* Scratch.use(Effect.succeed).pipe(Effect.provide(ScratchLive));
+  const copied = yield* scratch.acquire(root, ["src/generated.ts"]);
+  expect(yield* fs.readFileString(`${copied.path}/src/tracked.ts`)).toBe("export const tracked = 1;");
+  expect(yield* fs.readFileString(`${copied.path}/src/untracked.ts`)).toBe("export const untracked = 2;");
+  expect(yield* fs.exists(`${copied.path}/.alchemy`)).toBe(false);
+  expect(yield* fs.exists(`${copied.path}/build`)).toBe(false);
+  expect(yield* fs.readFileString(`${copied.path}/src/generated.ts`)).toBe("export const generated = 4;");
+  // .gitignore, tracked, untracked and the kept mutation file.
+  expect(copied.copied?.files).toBe(4);
+  expect(copied.copied?.bytes).toBeLessThan(1024);
+  // Without the keep list, an ignored source stays behind like any other.
+  const plain = yield* scratch.acquire(root);
+  expect(yield* fs.exists(`${plain.path}/src/generated.ts`)).toBe(false);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+it.live("outside Git, skips build output, coverage and Alchemy state", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "untracked-copy-" });
+  yield* fs.writeFileString(`${root}/keep.ts`, "export const keep = 1;");
+  for (const dir of [".alchemy", "dist", ".turbo", "coverage"]) {
+    yield* fs.makeDirectory(`${root}/${dir}`);
+    yield* fs.writeFileString(`${root}/${dir}/file`, "skipped");
+  }
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const copied = yield* Scratch.use(scratch => scratch.acquire(root)).pipe(Effect.provide(ScratchLive),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, { ...spawner, spawn: () => Effect.die("A non-Git project must not require a Git executable") }));
+  expect(yield* fs.readFileString(`${copied.path}/keep.ts`)).toBe("export const keep = 1;");
+  for (const dir of [".alchemy", "dist", ".turbo", "coverage"]) expect(yield* fs.exists(`${copied.path}/${dir}`), dir).toBe(false);
+  expect(copied.copied?.files).toBe(1);
+  // A build tree the package declares as an entry is still a runtime input.
+  yield* fs.writeFileString(`${root}/package.json`, '{"exports":"./dist/index.js"}');
+  const declared = yield* Scratch.use(scratch => scratch.acquire(root)).pipe(Effect.provide(ScratchLive),
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, { ...spawner, spawn: () => Effect.die("A non-Git project must not require a Git executable") }));
+  expect(yield* fs.readFileString(`${declared.path}/dist/file`)).toBe("skipped");
+  for (const dir of [".alchemy", ".turbo", "coverage"]) expect(yield* fs.exists(`${declared.path}/${dir}`), dir).toBe(false);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+// Integration proof: executes a replacement. Use an approved mutation-test host.
+const dependencies = decodeURIComponent(new URL("../../../fixtures/tagged-errors/node_modules", import.meta.url).pathname);
+it.live("runs a mutation on a Git fixture without copying its ignored state and prints the copy size once", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const console = yield* Console.Console;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "tracked-run-" }));
+  yield* git(root, ["init", "--quiet"]);
+  yield* fs.symlink(dependencies, `${root}/node_modules`);
+  yield* fs.writeFileString(`${root}/.gitignore`, "node_modules\n.alchemy/\nmutants.out*/\n");
+  yield* fs.writeFileString(`${root}/package.json`, '{"type":"module","scripts":{"test":"vitest run"}}');
+  yield* fs.writeFileString(`${root}/tsconfig.json`, '{"compilerOptions":{"noEmit":true},"include":["value.ts"]}');
+  const original = "export const value = () => true;";
+  yield* fs.writeFileString(`${root}/value.ts`, original);
+  yield* fs.writeFileString(`${root}/value.test.ts`, 'import { expect, it } from "vitest"; import { value } from "./value.ts"; it("value", () => expect(value()).toBe(true));');
+  yield* fs.writeFileString(`${root}/vitest.config.ts`, 'export default { test: { maxWorkers: 1, include: ["value.test.ts"] } };');
+  yield* git(root, ["add", ".gitignore", "package.json", "tsconfig.json", "value.ts", "value.test.ts", "vitest.config.ts"]);
+  yield* fs.makeDirectory(`${root}/.alchemy`);
+  yield* fs.writeFile(`${root}/.alchemy/state.bin`, tenMegabytes);
+  const mutants: Mutant[] = [{ id: "wrong", file: "value.ts", functionName: "value", returnType: "boolean", genre: "BooleanFlip",
+    description: "replace value with false", synthetic: false, span: { start: { line: 1, column: 1 }, end: { line: 1, column: original.length } },
+    replacement: { startOffset: original.indexOf("true"), endOffset: original.indexOf("true") + 4, text: "false" } }];
+  const config: RunConfig = { root, cold: true, tsconfig: "tsconfig.json", include: [], exclude: [], functionFilter: [],
+    jobs: 2, timeoutMultiplier: 5, minimumTimeoutMs: 10_000, neverTimeoutMs: 1000, outDir: "mutants.out" };
+  const warnings: string[] = [];
+  const report = yield* runMutants(config, Stream.fromIterable(mutants)).pipe(
+    Effect.provide(Layer.mergeAll(ScratchLive, TestRunnerLive)),
+    Effect.provideService(MutantSource, { generate: () => Stream.empty, notMutated: () => Effect.succeed([]), checkViable: () => Effect.succeed({ viable: true, diagnostics: [] }) }),
+    Effect.provideService(Reporter, { progress: () => Effect.void, write: () => Effect.void }),
+    Effect.provideService(Console.Console, { ...console, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } })
+  );
+  expect(report.results.map(result => result.outcome)).toEqual(["caught"]);
+  expect(yield* fs.readFileString(`${root}/value.ts`)).toBe(original);
+  const sizes = warnings.filter(line => line.startsWith("Scratch copy per job:"));
+  expect(sizes).toHaveLength(1);
+  const match = /^Scratch copy per job: (\d+) files, (\d+) bytes \([\d.]+ MiB\); 2 jobs$/.exec(sizes[0]!);
+  expect(match).not.toBeNull();
+  expect(Number(match![1])).toBe(6);
+  expect(Number(match![2])).toBeLessThan(tenMegabytes.length);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)), 90_000);

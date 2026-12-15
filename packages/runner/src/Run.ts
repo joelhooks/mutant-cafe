@@ -55,17 +55,21 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     ...(state.failure === undefined ? {} : { failure: state.failure._tag === "BaselineTimedOut" ? `BaselineTimedOut: ${state.failure.message}` : state.failure._tag === "BaselineFailed" ? `${state.failure._tag}: ${formatTestCommand(state.failure.command)}\n${state.failure.output.slice(-8000)}` : String(state.failure) })
   }).report;
   const capture = <A, R>(effect: Effect.Effect<A, RunError, R>) => Effect.result(effect);
-  const copying = createEffectLogic(({ input }: { input: number }) => capture(Effect.gen(function* () {
+  const copying = createEffectLogic(({ input }: { input: ReadonlyArray<Mutant> }) => capture(Effect.gen(function* () {
+    // Mutated files must be in every copy, even when Git ignores them.
+    const keep = [...new Set(input.map(mutant => mutant.file))];
     const acquire = Effect.gen(function* () {
-      const dir = yield* scratch.acquire(config.root);
-      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input);
+      const dir = yield* scratch.acquire(config.root, keep);
+      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input.length);
       return dir;
     }).pipe(Effect.mapError(error => error._tag === "ScratchError" ? error : new ScratchError({ operation: "warm runner", path: config.root, message: String(error) })));
     const pool = yield* Pool.make({ acquire, size: jobs }).pipe(
       Effect.provideService(Scope.Scope, scope));
     // Force the first acquisition in the copying phase. The pool owns the
     // tree; this short lease does not reserve a worker during later tests.
-    yield* Effect.scoped(Pool.get(pool));
+    const first = yield* Effect.scoped(Pool.get(pool));
+    // One line, so a huge copy is visible before every job makes its own.
+    if (first.copied !== undefined) yield* Console.warn(`Scratch copy per job: ${first.copied.files} files, ${first.copied.bytes} bytes (${(first.copied.bytes / 1024 / 1024).toFixed(1)} MiB); ${jobs} job${jobs === 1 ? "" : "s"}`);
     return new ScratchPool(pool);
   })));
   const baselining = createEffectLogic(({ input }: { input: ScratchPool | undefined }) => capture(Effect.gen(function* () {
@@ -282,7 +286,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       RESULT: ({ context, event }) => ({ context: { ...context, results: [...context.results, event.result] } })
     },
     states: {
-      copying: { invoke: { src: "copying", input: ({ context }) => context.pending.length, onDone: ({ context, event }) => Result.isSuccess(event.output)
+      copying: { invoke: { src: "copying", input: ({ context }) => context.pending, onDone: ({ context, event }) => Result.isSuccess(event.output)
         ? { target: "baseline", context: { ...context, pool: event.output.success } }
         : { target: "failed", context: { ...context, failure: event.output.failure } } } },
       baseline: { invoke: {
