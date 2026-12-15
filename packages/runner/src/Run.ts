@@ -55,6 +55,10 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     ...(state.failure === undefined ? {} : { failure: state.failure._tag === "BaselineTimedOut" ? `BaselineTimedOut: ${state.failure.message}` : state.failure._tag === "BaselineFailed" ? `${state.failure._tag}: ${formatTestCommand(state.failure.command)}\n${state.failure.output.slice(-8000)}` : String(state.failure) })
   }).report;
   const capture = <A, R>(effect: Effect.Effect<A, RunError, R>) => Effect.result(effect);
+  // A copy whose owned test process may have survived cleanup is never leased
+  // again. The pool replaces it; the old copy is released with its last lease.
+  const retire = (pool: Pool.Pool<ScratchDir, ScratchError>, dir: ScratchDir) => tests.retired === undefined ? Effect.void
+    : tests.retired(dir).pipe(Effect.flatMap(retired => retired ? Pool.invalidate(pool, dir) : Effect.void));
   const copying = createEffectLogic(({ input }: { input: ReadonlyArray<Mutant> }) => capture(Effect.gen(function* () {
     // Mutated files must be in every copy, even when Git ignores them.
     const keep = [...new Set(input.map(mutant => mutant.file))];
@@ -76,7 +80,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     if (input === undefined) return yield* Effect.die("Missing scratch pool");
     const baseline = yield* Effect.scoped(Effect.gen(function* () {
       const dir = yield* Pool.get(input.value);
-      return yield* tests.baseline(dir, path.isAbsolute(config.tsconfig) ? path.relative(config.root, config.tsconfig) : config.tsconfig, config.baselineTimeoutMs);
+      return yield* tests.baseline(dir, path.isAbsolute(config.tsconfig) ? path.relative(config.root, config.tsconfig) : config.tsconfig, config.baselineTimeoutMs)
+        .pipe(Effect.ensuring(retire(input.value, dir)));
     }));
     return { baseline, timeoutMs: config.timeoutMs ?? Math.max(config.minimumTimeoutMs, Math.ceil(config.timeoutMultiplier * baseline.durationMs)) };
   })));
@@ -170,7 +175,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       while (originalTimeouts.has(probeTimeout)) probeTimeout++;
       const measured = yield* Effect.scoped(Effect.gen(function* () {
         const dir = yield* Pool.get(dirs);
-        return yield* tests.runRelated(dir, path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file, input.state.timeoutMs, probeTimeout);
+        return yield* tests.runRelated(dir, path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file, input.state.timeoutMs, probeTimeout)
+          .pipe(Effect.ensuring(retire(dirs, dir)));
       }));
       if (measured.status === "timedOut") return yield* new BaselineTimedOut({ timeoutMs: input.state.timeoutMs, command: measured.command,
         message: `Clean related probe exceeded ${input.state.timeoutMs / 1000} seconds. Increase --timeout for a longer probe.` });
@@ -232,7 +238,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
             yield* dir.revert(mutant);
             if (tests.invalidate) yield* tests.invalidate(dir, localFile);
           }).pipe(Effect.orDie)
-        );
+        ).pipe(Effect.ensuring(retire(dirs, dir)));
         const selectedIssues = unreliableFor(input.state.baseline, localFile, run.testFiles);
         const result: MutantResult = {
           mutant,

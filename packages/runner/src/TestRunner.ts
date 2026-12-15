@@ -40,10 +40,18 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
   const openedAt = new Map<string, number>();
   const selectors = new Map<string, Effect.Success<ReturnType<typeof openWarmRunner>>>();
   const bunScripts = new Map<string, ParsedBunTestScript>();
+  // Test files the clean Bun baseline discovered, package-relative. Scratch
+  // copies are identical, so one baseline covers every copy. Without it a
+  // narrowed selection could name tests the baseline never ran.
+  let bunDiscovered: ReadonlySet<string> = new Set();
+  // Scratch copies whose process cleanup degraded. Run retires them.
+  const retired = new Set<string>();
+  const selectBun = (dir: ScratchDir, file: string, parsedScript: ParsedBunTestScript) =>
+    selectBunRelatedTests(dir.path, file, parsedScript, bunDiscovered);
   const runBun = (dir: ScratchDir, parsedScript: ParsedBunTestScript, overallMs: number, file?: string, testTimeoutMs?: number) =>
     Effect.gen(function* () {
       const started = yield* Clock.currentTimeMillis;
-      const targets = file === undefined ? [] : yield* selectBunRelatedTests(dir.path, file, parsedScript).pipe(
+      const targets = file === undefined ? [] : yield* selectBun(dir, file, parsedScript).pipe(
         Effect.timeoutOrElse({ duration: Math.floor(overallMs / 4), orElse: () => Effect.succeed([]) }),
       );
       const elapsed = (yield* Clock.currentTimeMillis) - started;
@@ -52,6 +60,10 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
         isBaseline: file === undefined, testTimeoutMs, processesSince: openedAt.get(dir.path),
         onBackstop: onBackstop(dir.path), onCommand: command => { lastCommands.set(dir.path, command); },
       });
+      if (run.processCleanup === "warning") {
+        retired.add(dir.path);
+        yield* Console.warn(`Warning: retiring scratch copy ${dir.path}; an owned Bun test process may have survived cleanup`);
+      }
       // Bun has no reachability probe. A full-suite pass cannot prove the file was loaded.
       const fallback = file !== undefined && targets.length === 0;
       return { ...run, durationMs: elapsed + run.durationMs,
@@ -180,7 +192,7 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       scopes.set(dir.path, yield* Scope.Scope);
       openedAt.set(dir.path, yield* Clock.currentTimeMillis);
       yield* Effect.addFinalizer(() => Effect.sync(() => {
-        bunScripts.delete(dir.path);
+        bunScripts.delete(dir.path); retired.delete(dir.path);
         sessions.delete(dir.path); selectors.delete(dir.path); auto.delete(dir.path); primers.delete(dir.path); scopes.delete(dir.path); backstopTotals.delete(dir.path); openedAt.delete(dir.path); lastCommands.delete(dir.path);
         if (scopes.size === 0) { baselineBudgetMs = DEFAULT_BASELINE_TIMEOUT_MS; warmDisabled = false; automaticMode = "pending"; hostRestarts = 0; poolResets = 0; warned = false; modeReason = undefined; }
       }));
@@ -200,9 +212,10 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
 
     }),
     invalidate: (dir, file) => sessions.get(dir.path)?.invalidate(file) ?? Effect.void,
+    retired: dir => Effect.sync(() => retired.has(dir.path)),
     selectRelated: Effect.fn("TestRunner.selectRelated")(function* (dir: ScratchDir, file: string) {
       const script = bunScripts.get(dir.path);
-      if (script) return yield* selectBunRelatedTests(dir.path, file, script).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path));
+      if (script) return yield* selectBun(dir, file, script).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.provideService(Path.Path, path));
       const session = sessions.get(dir.path);
       if (session !== undefined && !warmDisabled) return yield* session.select(file);
       let selector = selectors.get(dir.path) ?? selectors.values().next().value;
@@ -249,6 +262,7 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       lastCommands.delete(dir.path);
       const script = bunScripts.get(dir.path);
       if (script) {
+        bunDiscovered = new Set();
         const run = yield* runBun(dir, script, timeoutMs);
         if (run.status === "timedOut") return yield* baselineTimedOut(timeoutMs, run.command);
         if (run.status === "untested") return yield* new BaselineFailed({
@@ -256,6 +270,7 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
           output: run.output + "\nBun baseline ran no tests. Check test filters and skipped tests.",
         });
         if (run.status === "failed") return yield* new BaselineFailed({ exitCode: run.exitCode, output: run.output, command: run.command });
+        bunDiscovered = new Set(run.testFiles ?? []);
         return { durationMs: run.durationMs, testCommand: run.command, unreliable: [],
           telemetryWarnings: run.telemetryWarnings, testDurations: run.testDurations, testFileDurations: run.testFileDurations,
           runnerModeReason: "Bun test runner (cold)", runnerMode: "cold" as const };

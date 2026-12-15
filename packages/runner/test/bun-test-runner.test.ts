@@ -4,13 +4,13 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "@effect/vitest";
 import { beforeEach } from "vitest";
-import { MutantSource, Reporter, TestRunner, type Mutant } from "@mutant-cafe/core";
+import { MutantSource, Reporter, Scratch, TestRunner, TestSpawnError, type Mutant } from "@mutant-cafe/core";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { executeBunTest, parseBunJunit, parseBunTestScript, readBunScript, selectBunRelatedTests } from "../src/BunTest.ts";
-import { ProcessInspector } from "../src/ProcessTree.ts";
+import { acquireProcessTree, ProcessInspector } from "../src/ProcessTree.ts";
 import { preflight } from "../src/Preflight.ts";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -202,12 +202,32 @@ it.live("selects related bun test files via static import graph", () =>
       'let i = 0; const half = i-- / 2; import { a } from "../src/a.ts"; const q = half / 2;',
       'const half = 4 / 2; import { a } from "../src/a.ts"; const quarter = half / 2;',
       'const t = `${`/*`}`; import { a } from "../src/a.ts"; // */',
+      // A keyword spelled as a property name is an operand, not a regex prefix.
+      'const obj = { of: 4 }; const half = obj.of / 2; import { a } from "../src/a.ts"; const q = half / 2;',
+      'const obj = { of: 4 }; const half = obj?.of / 2; import { a } from "../src/a.ts"; const q = half / 2;',
+      'const obj = { in: 4 }; const half = obj. /* c */ in / 2; import { a } from "../src/a.ts"; const q = half / 2;',
+      'const obj = { return: 4 }; const half = obj?.// c\nreturn / 2; import { a } from "../src/a.ts"; const q = half / 2;',
+      'class C { #of = 4; h = this.#of / 2; } import { a } from "../src/a.ts"; const q = 1 / 2;',
+      'const q = [.../\'/.source]; import { a } from "../src/a.ts";',
       '#!/usr/bin/env bun\nimport { a } from "../src/a.ts"',
     ]) {
       yield* fs.writeFileString(`${root}/test/other.test.ts`, text);
       expect(yield* selectBunRelatedTests(root, "src/a.ts"), text).toEqual(["./test/b.test.ts", "./test/other.test.ts"]);
       yield* fs.remove(`${root}/test/other.test.ts`);
     }
+    // Bun's discovery skips hidden directories, though their modules still
+    // resolve. A hidden file is discovered and stays a path, not a filter.
+    yield* fs.makeDirectory(`${root}/.hidden`);
+    yield* fs.writeFileString(`${root}/.hidden/hidden.test.ts`, 'import { a } from "../src/a.ts";');
+    yield* fs.writeFileString(`${root}/.hidden/helper.ts`, 'export { a } from "../src/a.ts";');
+    yield* fs.writeFileString(`${root}/test/.dot.test.ts`, 'import { a } from "../.hidden/helper.ts";');
+    expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/.dot.test.ts", "./test/b.test.ts"]);
+    // Only the baseline's discovered files may narrow; anything else falls back.
+    expect(yield* selectBunRelatedTests(root, "src/a.ts", undefined, new Set(["test/.dot.test.ts", "test/b.test.ts"]))).toEqual(["./test/.dot.test.ts", "./test/b.test.ts"]);
+    expect(yield* selectBunRelatedTests(root, "src/a.ts", undefined, new Set(["test/b.test.ts"]))).toEqual([]);
+    expect(yield* selectBunRelatedTests(root, "src/unrelated.ts", undefined, new Set(["test/unrelated.test.ts"]))).toEqual(["./test/unrelated.test.ts"]);
+    yield* fs.remove(`${root}/.hidden`, { recursive: true });
+    yield* fs.remove(`${root}/test/.dot.test.ts`);
     for (const ext of ["tsx", "jsx", "js"]) {
       const banner = `${root}/src/Banner.${ext}`;
       yield* fs.writeFileString(banner, "export const Banner = () => <p>Don't panic</p>;");
@@ -680,4 +700,163 @@ it.live.skipIf(!hasBun)("runs bun test baseline, catches failing mutants, misses
     expect((yield* runner.runRelated(dir, "src/calc.ts", 15_000)).status).toBe("untested");
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
   30_000,
+);
+
+const valueMutant = (file: string, original: string, text: string): Mutant => {
+  const offset = original.indexOf("1");
+  return {
+    id: `${file}:${text}`, file, functionName: "value", returnType: "number", genre: "FnValue",
+    description: `replace 1 with ${text}`, synthetic: false,
+    span: { start: { line: 1, column: offset + 1 }, end: { line: 1, column: offset + 2 } },
+    replacement: { startOffset: offset, endOffset: offset + 1, text },
+  };
+};
+const runBunMutants = (root: string, items: ReadonlyArray<Mutant>) => runMutants({
+  runner: "bun", root, tsconfig: "tsconfig.json", include: ["*.ts"], exclude: [], functionFilter: [],
+  jobs: 1, timeoutMultiplier: 5, minimumTimeoutMs: 15_000, neverTimeoutMs: 1_000, outDir: "mutants.out",
+}, Stream.fromIterable(items)).pipe(
+  Effect.provideService(MutantSource, { notMutated: () => Effect.succeed([]), generate: () => Stream.empty,
+    checkViable: () => Effect.succeed({ viable: true, diagnostics: [] }) }),
+  Effect.provideService(Reporter, { progress: () => Effect.void, write: () => Effect.void }),
+);
+
+it.live.skipIf(!hasBun)("never selects hidden-directory tests the Bun baseline did not discover", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const value = 1;";
+    yield* fs.writeFileString(`${root}/value.ts`, original);
+    yield* fs.makeDirectory(`${root}/.hidden`);
+    yield* fs.writeFileString(`${root}/.hidden/hidden.test.ts`, 'import { test, expect } from "bun:test"; import { value } from "../value.ts"; test("hidden", () => expect(value).toBe(1));');
+    yield* fs.writeFileString(`${root}/visible.test.ts`, 'import { test, expect } from "bun:test"; import { value } from "./value.ts"; test("visible", () => expect(value).toBeGreaterThan(0));');
+    const report = yield* runBunMutants(root, [valueMutant("value.ts", original, "2")]);
+    // Explicitly naming the hidden test would run it and count a false catch.
+    expect(report.results.map(result => result.outcome)).toEqual(["missed"]);
+    expect(report.results[0]?.testCommand).toContain("./visible.test.ts");
+    expect(report.results[0]?.testCommand.some(arg => arg.includes(".hidden"))).toBe(false);
+    // A hidden test as the only importer falls back to the baseline's full suite.
+    yield* fs.remove(`${root}/visible.test.ts`);
+    yield* fs.writeFileString(`${root}/other.test.ts`, 'import { test } from "bun:test"; test("other", () => {});');
+    const fallback = yield* runBunMutants(root, [valueMutant("value.ts", original, "2")]);
+    expect(fallback.results.map(result => result.outcome)).toEqual(["untested"]);
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
+  60_000,
+);
+
+it.live.skipIf(!hasBun)("keeps an import after division by a keyword-named property", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const a = 1;";
+    yield* fs.writeFileString(`${root}/a.ts`, original);
+    yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./a.ts"; import { test } from "bun:test"; test("direct", () => {});');
+    yield* fs.writeFileString(`${root}/member.test.ts`, [
+      'import { test, expect } from "bun:test";',
+      'const obj = { of: 4 }; const half = obj?.of / 2; import { a } from "./a.ts"; const q = half / 2;',
+      'test("member", () => expect(a + q).toBe(2));',
+    ].join("\n"));
+    const report = yield* runBunMutants(root, [{ ...valueMutant("a.ts", original, "0"), functionName: "a" }]);
+    expect(report.results.map(result => result.outcome)).toEqual(["caught"]);
+    expect(report.results[0]?.testCommand).toContain("./member.test.ts");
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
+  60_000,
+);
+
+// Records every ownership directory and can stall the preload write.
+const trackedFs = (fs: FileSystem.FileSystem, directories: Array<string>, stall: boolean): FileSystem.FileSystem => ({
+  ...fs,
+  makeTempDirectory: options => fs.makeTempDirectory(options).pipe(Effect.tap(directory => Effect.sync(() => {
+    if (options?.prefix === "mutant-processes-") directories.push(directory);
+  }))),
+  writeFileString: (file, data, options) => stall && file.endsWith("/register.mjs") ? Effect.never : fs.writeFileString(file, data, options),
+});
+
+it.live.skipIf(!hasBun)("removes an ownership directory whose preload write is interrupted", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; test("a", () => {});');
+    const directories: Array<string> = [];
+    const run = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript(), overallMs: 500, isBaseline: false })
+      .pipe(Effect.provideService(FileSystem.FileSystem, trackedFs(fs, directories, true)));
+    expect(run.status).toBe("timedOut");
+    expect(run.processCleanup).toBe("clean");
+    expect(directories).toHaveLength(1);
+    expect(yield* fs.exists(directories[0]!)).toBe(false);
+    // The bare acquisition is just as atomic.
+    const bare = yield* Effect.scoped(acquireProcessTree(root)).pipe(
+      Effect.provideService(FileSystem.FileSystem, trackedFs(fs, directories, true)), Effect.timeout(300), Effect.flip);
+    expect(bare._tag).toBe("TimeoutError");
+    expect(directories).toHaveLength(2);
+    expect(yield* fs.exists(directories[1]!)).toBe(false);
+    // A degraded sweep keeps its ledger for diagnosis.
+    const warnings: Array<string> = [];
+    const original = yield* Console.Console;
+    const outcome = yield* Effect.scoped(Effect.gen(function* () {
+      const tree = yield* acquireProcessTree(root);
+      return yield* tree.cleanup;
+    })).pipe(
+      Effect.provideService(FileSystem.FileSystem, trackedFs(fs, directories, false)),
+      Effect.provideService(ProcessInspector, { inspect: () => Effect.fail(new TestSpawnError({ command: ["ps"], message: "inspector unavailable" })) }),
+      Effect.provideService(Console.Console, { ...original, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }));
+    expect(outcome).toBe("warning");
+    expect(yield* fs.exists(`${directories[2]!}/pids.jsonl`)).toBe(true);
+    expect(warnings.join("\n")).toContain("ownership ledger kept");
+    yield* fs.remove(directories[2]!, { recursive: true });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live.skipIf(!hasBun)("retires every scratch copy whose Bun cleanup could not inspect processes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const outside = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const value = 1;";
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test" } }));
+    yield* fs.writeFileString(`${root}/value.ts`, original);
+    // A detached child with closed pipes outlives Bun and never blocks draining.
+    yield* fs.writeFileString(`${root}/value.test.ts`, [
+      'import { spawn } from "node:child_process"; import { appendFileSync } from "node:fs";',
+      'import { test, expect } from "bun:test"; import { value } from "./value.ts";',
+      'test("value", () => {',
+      '  const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true }); child.unref();',
+      `  appendFileSync(${JSON.stringify(`${outside}/pids`)}, child.pid + "\\n");`,
+      '  expect(value).toBeGreaterThan(0);',
+      '});',
+    ].join("\n"));
+    const scratch = yield* Scratch;
+    const acquired: Array<string> = [];
+    const released: Array<string> = [];
+    const warnings: Array<string> = [];
+    const console = yield* Console.Console;
+    const pids = Effect.gen(function* () {
+      const text = yield* fs.readFileString(`${outside}/pids`).pipe(Effect.orElseSucceed(() => ""));
+      return text.split("\n").filter(Boolean).map(Number);
+    });
+    // Survivors are the test's own; kill them whatever the outcome.
+    yield* Effect.addFinalizer(() => pids.pipe(Effect.flatMap(list => Effect.sync(() => {
+      for (const pid of list) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }))));
+    const report = yield* runBunMutants(root, [valueMutant("value.ts", original, "2"), valueMutant("value.ts", original, "0")]).pipe(
+      Effect.provideService(Scratch, { ...scratch, acquire: (from, keep) => scratch.acquire(from, keep).pipe(
+        Effect.tap(dir => Effect.sync(() => { acquired.push(dir.path); })),
+        Effect.tap(dir => Effect.addFinalizer(() => Effect.sync(() => { released.push(dir.path); })))) }),
+      Effect.provideService(ProcessInspector, { inspect: () => Effect.fail(new TestSpawnError({ command: ["ps"], message: "inspector unavailable" })) }),
+      Effect.provideService(Console.Console, { ...console, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }));
+    // Completed Bun verdicts stand; only reuse of the copy changes.
+    expect(report.failure).toBeUndefined();
+    expect(report.results.map(result => result.outcome)).toEqual(["missed", "caught"]);
+    expect(report.results.every(result => result.testCommand.includes("./value.test.ts"))).toBe(true);
+    // Baseline, the first and the second mutant each ran in a fresh copy.
+    expect(new Set(acquired.slice(0, 3)).size).toBe(3);
+    expect(acquired.length).toBeGreaterThanOrEqual(3);
+    for (const dir of acquired.slice(0, 3)) expect(released).toContain(dir);
+    expect(warnings.filter(line => line.includes("retiring scratch copy"))).toHaveLength(3);
+    // Unverifiable PIDs were never signalled: every survivor is still alive.
+    const survivors = yield* pids;
+    expect(survivors).toHaveLength(3);
+    for (const pid of survivors) expect(() => process.kill(pid, 0)).not.toThrow();
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
+  60_000,
 );

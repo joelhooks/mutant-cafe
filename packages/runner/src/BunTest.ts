@@ -380,15 +380,22 @@ function moduleSource(text: string, jsx: boolean): string | undefined {
       // A slash after a postfix increment or decrement denotes division.
       prev = ch + ch;
       i += 2;
+    } else if (text.startsWith("...", i)) {
+      // Spread precedes an expression, never a property name.
+      prev = "...";
+      i += 3;
     } else if (/\s/.test(ch)) {
       i++;
     } else if (/[\w$]/.test(ch)) {
       let j = i;
       while (j < text.length && /[\w$]/.test(text[j]!)) j++;
-      prev = text.slice(i, j);
+      // A property name after `.`, `?.` or `#` is an operand even when it
+      // spells a keyword: `obj.of / 2` divides.
+      const word = text.slice(i, j);
+      prev = (prev === "." || prev === "#") && REGEX_KEYWORDS.has(word) ? "_" : word;
       i = j;
     } else {
-      if (ch === "/" && (prev === "" || /^[(,=:[!&|?{};+\-*%<>~^]$/.test(prev) || REGEX_KEYWORDS.has(prev))) {
+      if (ch === "/" && (prev === "" || prev === "..." || /^[(,=:[!&|?{};+\-*%<>~^]$/.test(prev) || REGEX_KEYWORDS.has(prev))) {
         let j = i + 1;
         let inClass = false;
         for (; j < text.length && text[j] !== "\n" && (inClass || text[j] !== "/"); j++) {
@@ -451,11 +458,15 @@ function runtimeSpecifiers(code: string): Array<string> {
 /**
  * Static import-graph related test selection for Bun test projects.
  * Returns package-relative `./...` test file paths that transitively import `targetFile`.
+ * `discovered` holds the package-relative test files the clean baseline ran.
+ * A selected file outside it would run only because it was named explicitly,
+ * so any such file forces the full-suite fallback.
  */
 export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(function* (
   root: string,
   targetFile: string,
   script: ParsedBunTestScript = parseBunTestScript(),
+  discovered?: ReadonlySet<string>,
 ) {
   // Preserve the baseline's filters, custom configuration and preload semantics.
   if (script.preArgs.length || script.args.length || process.env.BUN_OPTIONS) return [];
@@ -534,9 +545,14 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
   const related: Array<string> = [];
   for (const file of sources.keys()) {
     if (!TEST_FILE_PATTERN.test(file)) continue;
+    const rel = path.relative(resolvedRoot, file);
+    // Bun's default discovery skips hidden directories, though their modules
+    // still resolve as dependencies. Naming such a test would run it anyway.
+    if (rel.split(path.sep).slice(0, -1).some(segment => segment.startsWith("."))) continue;
     if (reachesTarget(file)) {
-      const rel = path.relative(resolvedRoot, file);
-      related.push(rel.startsWith(".") ? rel : `./${rel}`);
+      if (discovered !== undefined && !discovered.has(rel.split(path.sep).join("/"))) return [];
+      // Always a path: a bare ".name.test.ts" would be a substring filter.
+      related.push(`./${rel}`);
     }
   }
   related.sort();
@@ -659,8 +675,9 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   );
 
   // Cleanup must finish before the scratch copy is reused, but it never
-  // changes the verdict of a Bun process that already exited.
-  if (owned !== undefined) yield* owned.cleanup;
+  // changes the verdict of a Bun process that already exited. A degraded
+  // sweep is reported separately: the caller must retire this scratch copy.
+  const processCleanup = owned === undefined ? "clean" as const : yield* owned.cleanup;
   const exitCode = exited ?? 124;
   const rawStatus = exited === undefined ? ("timedOut" as const) : exited === 0 ? ("passed" as const) : ("failed" as const);
   if (exited === undefined) {
@@ -711,5 +728,6 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
     backstopMs: backstopTotal,
     telemetryWarnings: cleaned.warnings,
     exitCode,
+    processCleanup,
   };
 }, Effect.scoped);

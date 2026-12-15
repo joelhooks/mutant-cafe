@@ -167,15 +167,26 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
   const acquisitionError = (script: string) => (error: { readonly message: string }) => new TestSpawnError({
     command: [process.execPath, ...launchArgs(script)], message: `Cannot prepare process ownership: ${error.message}`
   });
-  const directory = yield* fs.makeTempDirectory({ prefix: "mutant-processes-" }).pipe(
-    Effect.mapError(acquisitionError("<unallocated ownership preload>")));
+  type Outcome = "clean" | "warning";
+  // Assigned once the sweep exists. Until then no owned process was spawned.
+  let release: Effect.Effect<Outcome> = Effect.succeed("clean");
+  // Allocation and its removal are registered atomically: an interrupt during
+  // the preload writes below must not leak the directory or its live ledger.
+  // A degraded sweep keeps the ledger for diagnosis.
+  const directory = yield* Effect.acquireRelease(
+    fs.makeTempDirectory({ prefix: "mutant-processes-" }).pipe(
+      Effect.mapError(acquisitionError("<unallocated ownership preload>")),
+      Effect.tap(directory => Effect.sync(() => { liveLedgers.add(`${directory}/pids.jsonl`); }))),
+    directory => Effect.suspend(() => release).pipe(
+      Effect.flatMap(outcome => outcome === "clean" ? fs.remove(directory, { recursive: true }).pipe(Effect.interruptible, Effect.timeout(2000),
+        Effect.catch(error => Console.warn(`Warning: cannot remove process ledger directory: ${error.message}`))) : Effect.void),
+      Effect.ensuring(Effect.sync(() => { liveLedgers.delete(`${directory}/pids.jsonl`); }))));
   const ledger = `${directory}/pids.jsonl`;
   const script = `${directory}/register.mjs`;
   const token = yield* Effect.sync(randomUUID);
   const url = pathToFileURL(script).href;
   yield* fs.writeFileString(ledger, "").pipe(Effect.mapError(acquisitionError(script)));
   yield* fs.writeFileString(script, preloadSource).pipe(Effect.mapError(acquisitionError(script)));
-  liveLedgers.add(ledger);
   const trace = (stage: string, details: { readonly [key: string]: number | string } = {}) => {
     const destination = process.env.MUTANT_CAFE_PROCESS_TRACE;
     return destination ? Clock.currentTimeMillis.pipe(Effect.flatMap(at => fs.writeFileString(destination, JSON.stringify({ at, pid: process.pid, ppid: process.ppid, stage, ...details }) + "\n", { flag: "a" })), Effect.timeout(100), Effect.catch(() => Effect.void)) : Effect.void;
@@ -340,7 +351,6 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
     yield* Effect.sync(() => onBackstop?.(elapsed));
   });
   const semaphore = yield* Semaphore.make(1);
-  type Outcome = "clean" | "warning";
   let closed: Outcome | undefined;
   const sweep = (preserved: ReadonlyArray<number>, retained: ReadonlyArray<Record> = []) => Effect.scoped(Effect.gen(function* () {
   deadline = performance.now() + 10_000;
@@ -400,14 +410,13 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
   return result.failure ? "warning" as const : "clean" as const;
   })).pipe(Effect.uninterruptible);
   const reap = (preserved: ReadonlyArray<number>, retained: ReadonlyArray<Record> = []) => semaphore.withPermit(Effect.suspend(() => closed === undefined ? sweep(preserved, retained) : Effect.succeed(closed)));
-  const cleanup = semaphore.withPermit(Effect.gen(function* () {
+  // The first sweep's outcome is final: "warning" means an owned process may
+  // survive, so callers must not reuse its working directory.
+  const cleanup: Effect.Effect<Outcome> = semaphore.withPermit(Effect.gen(function* () {
     if (closed === undefined) closed = yield* sweep([]);
+    return closed;
   }));
-  yield* Effect.addFinalizer(() => Effect.gen(function* () {
-    yield* cleanup;
-    if (closed === "clean") yield* fs.remove(directory, { recursive: true }).pipe(Effect.interruptible, Effect.timeout(2000),
-      Effect.catch(error => Console.warn(`Warning: cannot remove process ledger directory: ${error.message}`)));
-  }).pipe(Effect.ensuring(Effect.sync(() => { liveLedgers.delete(ledger); }))));
+  release = cleanup;
   const existing = process.env.NODE_OPTIONS ?? "";
   const dropped = [...new Set(inherited.dropped)].filter(flag => !warnedRuntimeFlags.has(flag));
   if (dropped.length) {
