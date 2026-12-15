@@ -321,6 +321,13 @@ const REGEX_KEYWORDS = new Set([
 // Hide comments and literal text from the import scanner. Preserve module
 // specifiers and the executable expressions inside template literals.
 function moduleSource(text: string, jsx: boolean): string | undefined {
+  // JSX prose can look like strings, comments or regexes. Only scan the
+  // prefix before possible markup, and bail out if the rest could load code.
+  const markup = jsx ? text.indexOf("<") : -1;
+  if (markup >= 0) {
+    if (/\b(?:import|from|mock|require|createRequire|globalThis|global|window)\b/.test(text.slice(markup))) return undefined;
+    text = text.slice(0, markup);
+  }
   const out = text.split("");
   const blank = (from: number, to: number) => {
     for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";
@@ -349,12 +356,7 @@ function moduleSource(text: string, jsx: boolean): string | undefined {
         if (text[j] === "\n") break;
         if (text[j] === "\\") j++;
       }
-      if (text[j] !== ch) {
-        // An apostrophe in JSX prose (e.g. Don't) need not close a string.
-        if (!jsx || ch !== "'" || !/\w/.test(text[i - 1] ?? "") || prev === "from" || prev === "import") return undefined;
-        i++;
-        continue;
-      }
+      if (text[j] !== ch) return undefined;
       if (prev !== "from" && prev !== "import") blank(i + 1, j);
       i = j + 1;
       prev = "\"";

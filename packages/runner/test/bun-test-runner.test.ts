@@ -212,6 +212,20 @@ it.live("selects related bun test files via static import graph", () =>
       const banner = `${root}/src/Banner.${ext}`;
       yield* fs.writeFileString(banner, "export const Banner = () => <p>Don't panic</p>;");
       expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts"]);
+      yield* fs.writeFileString(banner, "import './a.ts'; export const Banner = () => <p>Don't panic</p>;");
+      yield* fs.writeFileString(`${root}/test/banner.test.ts`, 'import "../src/Banner";');
+      expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts", "./test/banner.test.ts"]);
+      for (const body of [
+        "<p>Don't panic</p>; export { a } from './a.ts';",
+        "<p>Hello</p>; export { a } from './a.ts';",
+        "<div><p>Don't wait</p><button onClick={() => import('./a.ts')}>Load</button></div>",
+        "<p>Don't {String(require('./a.ts').a)}</p>",
+        "<p>Don't type /* here</p>;\nimport('./a.ts');\n/** doc */",
+      ]) {
+        yield* fs.writeFileString(banner, `export const Banner = () => ${body}`);
+        expect(yield* selectBunRelatedTests(root, "src/a.ts"), body).toEqual([]);
+      }
+      yield* fs.remove(`${root}/test/banner.test.ts`);
       yield* fs.remove(banner);
     }
     // Type-only and commented-out imports never load the module at runtime,
@@ -530,6 +544,26 @@ it.live.skipIf(!hasBun)("drains noisy Bun tests while retaining a bounded diagno
     expect(run.output.length).toBeLessThan(66_000);
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
   20_000,
+);
+
+it.live.skipIf(!hasBun)("keeps the only failing test when JSX precedes a re-export", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/a.ts`, "export const a = 1;");
+    yield* fs.writeFileString(`${root}/Banner.tsx`, "/* @jsxRuntime classic */\nexport const Banner = () => <p>Don't panic</p>; export { a } from './a.ts';");
+    yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./a"; import { test } from "bun:test"; test("direct", () => {});');
+    yield* fs.writeFileString(`${root}/banner.test.ts`, 'import { a } from "./Banner"; import { test, expect } from "bun:test"; test("banner", () => expect(a).toBe(1));');
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    const runner = yield* TestRunner;
+    yield* runner.open!(dir, false, false, 1, "bun");
+    yield* runner.baseline(dir, undefined, 15_000);
+    yield* fs.writeFileString(`${root}/a.ts`, "export const a = 0;");
+    const run = yield* runner.runRelated(dir, "a.ts", 15_000);
+    expect(run.status).toBe("failed");
+    expect(run.output).toContain("banner.test.ts");
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
 );
 
 it.live.skipIf(!hasBun)("includes indirect createRequire consumers alongside direct imports", () =>
