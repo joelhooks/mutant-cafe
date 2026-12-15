@@ -20,6 +20,8 @@ export const RunConfig = Schema.Struct({
   minimumTimeoutMs: Schema.Int,
   neverTimeoutMs: Schema.Int,
   outDir: Schema.String,
+  /** Ignored files to copy into scratch anyway, as globs relative to root. */
+  copyInclude: Schema.optional(Schema.Array(Schema.String)),
 });
 export type RunConfig = typeof RunConfig.Type;
 
@@ -31,5 +33,6 @@ export const ConfigFile = Schema.Struct({
   timeoutMultiplier: Schema.optional(Schema.Finite),
   minimumTimeoutMs: Schema.optional(Schema.Int),
   baselineTimeoutMs: Schema.optional(Schema.Int),
+  copy: Schema.optional(Schema.Struct({ include: Schema.optional(Schema.Array(Schema.String)) })),
 });
 export type ConfigFile = typeof ConfigFile.Type;
