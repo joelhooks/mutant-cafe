@@ -39,13 +39,20 @@ export interface ScratchDir {
   readonly poison?: (mutant: Mutant, signal: string, token: string) => Effect.Effect<void, ScratchError>;
 }
 
+/** Inputs scratch must copy even when Git ignores them, relative to the run root. */
+export interface ScratchKeep {
+  /** Exact files, such as the files under mutation. */
+  readonly files?: ReadonlyArray<string>;
+  /** Globs from `copy.include` or `--copy-include`. */
+  readonly include?: ReadonlyArray<string>;
+}
+
 export class Scratch extends Context.Service<
   Scratch,
   {
     /** Discover package-relative links without creating a scratch tree. */
     readonly inspect?: (root: string) => Effect.Effect<ReadonlyArray<string>, ScratchError>;
-    /** `keep` names files that must be copied even when Git ignores them. */
-    readonly acquire: (root: string, keep?: ReadonlyArray<string>) => Effect.Effect<ScratchDir, ScratchError, Scope.Scope>;
+    readonly acquire: (root: string, keep?: ScratchKeep) => Effect.Effect<ScratchDir, ScratchError, Scope.Scope>;
   }
 >()("mutant.cafe/Scratch") {}
 

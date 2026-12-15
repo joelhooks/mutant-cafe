@@ -49,6 +49,7 @@ Run it from the package whose tests you want to check. In a monorepo that resolv
 | `--advisory` | exit 0 for outcomes and baseline failure; usage and internal errors still fail |
 | `--file <glob>`, `--exclude <glob>` | choose source files (repeatable) |
 | `--jobs <n>` | scratch copies tested in parallel |
+| `--copy-include <glob>` | copy Git-ignored files matching this glob into each scratch copy (repeatable); replaces `copy.include` from config. See [What scratch copies](#what-scratch-copies) |
 | `--timeout <s>` | per-mutant test timeout; default 5× the baseline run, at least 20 s |
 | `--timeout-multiplier <x>`, `--minimum-test-timeout <s>` | tune that default |
 | `--output <dir>` | results directory, default `mutants.out` |
@@ -149,13 +150,20 @@ Precedence is **missed (2), unreliable (7), untested (2), then timeout (3)**. A 
 Each `--jobs` slot gets its own full copy under the system temp directory, which is often RAM. In a Git repository, a copy holds:
 
 - the files Git tracks, plus untracked files that aren't ignored (`git ls-files -co --exclude-standard`);
-- ignored trees that a package's `exports`, `imports`, `main`, `module` or `types` names, such as a workspace dependency's prebuilt `dist`;
-- ignored `.env*` files, which Vite and Vitest load;
-- the files being mutated, even when ignored.
+- ignored trees that a package's `exports`, `imports`, `main`, `module` or `types` names, such as a workspace dependency's prebuilt `dist`. Inside `.alchemy`, only the named entry path is copied, never the whole state tree;
+- ignored `.env*` files anywhere, including inside an ignored directory, because Vite and Vitest load them;
+- the files being mutated, even when ignored;
+- ignored files matching your `copy.include` globs.
 
-`node_modules` is never copied; each entry is linked. Ignored checkouts with their own `.git` or `node_modules` are linked back to the original, as described below. Everything else Git ignores stays behind: build output, caches, coverage, local infrastructure state. One `.alchemy` state directory once held 12 GB; four jobs copying it filled 60 GB of a RAM-backed `/tmp`. If your tests read an ignored generated file that no package entry names, generate it in test setup or stop ignoring it.
+`node_modules` is never copied; each entry is linked. Ignored checkouts with their own `.git` or `node_modules` are linked back to the original, as described below. Everything else Git ignores stays behind: build output, caches, coverage, local infrastructure state. One `.alchemy` state directory once held 12 GB; four jobs copying it filled 60 GB of a RAM-backed `/tmp`. If your tests read an ignored generated file that no package entry names, the baseline fails, and the failure message names the fix: list the file in `copy.include`, generate it in test setup, or stop ignoring it.
 
-Outside Git, scratch copies the tree recursively and skips `.git`, `node_modules` (linked), `mutants.out`, `.alchemy`, `dist`, `.turbo`, `coverage`, `.brain`, `.pi`, `.rift` and `.agent_sources`. A `dist`, `.alchemy`, `.turbo` or `coverage` tree that the sibling `package.json` names as an entry is still copied.
+```json
+{ "copy": { "include": ["private-generated/**"] } }
+```
+
+Globs are relative to the package root. `--copy-include <glob>` (repeatable) replaces the config list for one run.
+
+Outside Git, scratch copies the tree recursively and skips `.git`, `node_modules` (linked), `mutants.out`, `.alchemy`, `dist`, `.turbo`, `coverage`, `.brain`, `.pi`, `.rift` and `.agent_sources`. A `dist`, `.turbo` or `coverage` tree that the sibling `package.json` names as an entry is still copied; inside `.alchemy`, only the named entry path is. The files being mutated and `copy.include` matches are copied from inside a skipped tree. A `package.json` that isn't a regular file counts as no manifest.
 
 At the start of a run, mutant.cafe prints the size of one copy to stderr, for example `Scratch copy per job: 412 files, 1834201 bytes (1.7 MiB); 4 jobs`. Multiply by the job count for the total.
 

@@ -59,7 +59,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     // Mutated files must be in every copy, even when Git ignores them.
     const keep = [...new Set(input.map(mutant => mutant.file))];
     const acquire = Effect.gen(function* () {
-      const dir = yield* scratch.acquire(config.root, keep);
+      const dir = yield* scratch.acquire(config.root, { files: keep, include: config.copyInclude ?? [] });
       if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input.length);
       return dir;
     }).pipe(Effect.mapError(error => error._tag === "ScratchError" ? error : new ScratchError({ operation: "warm runner", path: config.root, message: String(error) })));
