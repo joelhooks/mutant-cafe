@@ -65,12 +65,36 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
       const first = parts[0]!;
       if (["node_modules", ".git"].includes(first)) continue;
       if (first !== ".alchemy") { kept.add(first); continue; }
-      // Never keep .alchemy wholesale: only the static part of the entry.
-      const wildcard = parts.findIndex(part => part.includes("*"));
-      const fixed = wildcard === -1 ? parts : parts.slice(0, wildcard);
-      if (fixed.length > 1) kept.add(fixed.join(path.sep));
+      // Never keep .alchemy wholesale: only the entry's own path, or the
+      // files its wildcard pattern matches (see entryFiles).
+      if (parts.length > 1) kept.add(relative);
     }
     return [...kept];
+  });
+  // Package exports `*` matches any substring, including "/".
+  const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const entryPattern = (entry: string) => new RegExp("^" + entry.split("*").map(escapeRegExp).join(".*") + "$");
+  const isDirectory = (file: string) => fs.stat(file).pipe(Effect.map(info => info.type === "Directory"), Effect.catch(() => Effect.succeed(false)));
+  // Regular files below dir, or dir itself when it is a file. Never descends
+  // into node_modules or the hard-skipped agent/VCS directories.
+  const walkFiles = (dir: string): Effect.Effect<ReadonlyArray<string>> => Effect.gen(function* () {
+    if (!(yield* isDirectory(dir))) return (yield* isFile(dir)) ? [dir] : [];
+    const found: Array<string> = [];
+    const names = yield* fs.readDirectory(dir).pipe(Effect.catch(() => Effect.succeed<Array<string>>([])));
+    for (const name of names) {
+      if (excludedParts.includes(name)) continue;
+      found.push(...(yield* walkFiles(path.join(dir, name))));
+    }
+    return found;
+  });
+  // Files an entry names: a wildcard entry is matched against the files under
+  // its fixed prefix; any other entry is its own path.
+  const entryFiles = (packageDir: string, entry: string) => Effect.gen(function* () {
+    if (!entry.includes("*")) return [path.join(packageDir, entry)];
+    const parts = entry.split(path.sep);
+    const prefix = path.join(packageDir, ...parts.slice(0, parts.findIndex(part => part.includes("*"))));
+    const pattern = entryPattern(entry);
+    return (yield* walkFiles(prefix)).filter(file => pattern.test(path.relative(packageDir, file)));
   });
   const inside = (root: string, target: string) => {
     const relative = path.relative(root, target);
@@ -182,7 +206,8 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
         // The files under mutation must exist in scratch even when ignored.
         for (const file of keep.files) {
           const target = path.resolve(source, file);
-          if (inside(copyRoot, target) && (yield* fs.exists(target))) selected.add(target);
+          if (inside(copyRoot, target) && !path.relative(copyRoot, target).split(path.sep).some(part => excludedParts.includes(part))
+            && (yield* fs.exists(target))) selected.add(target);
         }
         // Ignored does not mean unused: a workspace dependency may export
         // prebuilt output. Preserve each declared entry's top-level tree so
@@ -194,7 +219,7 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
             yield* Console.warn(`Warning: cannot inspect package entry points for scratch copying: ${file}`);
             continue;
           }
-          for (const entry of kept) selected.add(path.join(path.dirname(file), entry));
+          for (const entry of kept) for (const target of yield* entryFiles(path.dirname(file), entry)) selected.add(target);
         }
         directories = new Set([copyRoot]);
         for (const file of [...selected, ...linked]) {
@@ -242,18 +267,15 @@ export const ScratchLive = Layer.effect(Scratch, Effect.gen(function* () {
       const buildTrees = [".alchemy", "dist", ".turbo", "coverage"];
       const keptFiles = wanted.files.map(file => path.resolve(source, file));
       const copyKept = (tree: string, dest: string, entries: ReadonlyArray<string>) => Effect.gen(function* () {
-        const wanted_ = new Set<string>();
-        for (const entry of entries) wanted_.add(path.join(path.dirname(tree), entry));
-        for (const file of keptFiles) if (inside(tree, file)) wanted_.add(file);
-        if (wanted.include.length > 0) {
-          for (const name of yield* fs.readDirectory(tree, { recursive: true })) {
-            const file = path.join(tree, name);
-            const relative = path.relative(source, file).split(path.sep).join("/");
-            if (wanted.include.some(glob => matchesGlob(relative, glob)) && (yield* isFile(file))) wanted_.add(file);
-          }
-        }
-        for (const file of wanted_) {
-          if (!(yield* fs.exists(file))) continue;
+        const packageDir = path.dirname(tree);
+        const declared = new Set<string>();
+        for (const entry of entries) for (const file of yield* entryFiles(packageDir, entry)) declared.add(file);
+        for (const file of yield* walkFiles(tree)) {
+          const relative = path.relative(source, file).split(path.sep).join("/");
+          const wantedFile = keptFiles.includes(file) || path.basename(file).startsWith(".env")
+            || wanted.include.some(glob => matchesGlob(relative, glob))
+            || [...declared].some(entry => file === entry || inside(entry, file));
+          if (!wantedFile) continue;
           const target = path.join(dest, path.relative(tree, file));
           yield* fs.makeDirectory(path.dirname(target), { recursive: true });
           yield* copy(file, target, [], false);

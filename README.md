@@ -150,7 +150,7 @@ Precedence is **missed (2), unreliable (7), untested (2), then timeout (3)**. A 
 Each `--jobs` slot gets its own full copy under the system temp directory, which is often RAM. In a Git repository, a copy holds:
 
 - the files Git tracks, plus untracked files that aren't ignored (`git ls-files -co --exclude-standard`);
-- ignored trees that a package's `exports`, `imports`, `main`, `module` or `types` names, such as a workspace dependency's prebuilt `dist`. Inside `.alchemy`, only the named entry path is copied, never the whole state tree;
+- ignored trees that a package's `exports`, `imports`, `main`, `module` or `types` names, such as a workspace dependency's prebuilt `dist`. Inside `.alchemy`, only the named entry path is copied, never the whole state tree; a wildcard entry such as `./.alchemy/out/*.js` copies only the files it matches;
 - ignored `.env*` files anywhere, including inside an ignored directory, because Vite and Vitest load them;
 - the files being mutated, even when ignored;
 - ignored files matching your `copy.include` globs.
@@ -161,9 +161,11 @@ Each `--jobs` slot gets its own full copy under the system temp directory, which
 { "copy": { "include": ["private-generated/**"] } }
 ```
 
-Globs are relative to the package root. `--copy-include <glob>` (repeatable) replaces the config list for one run.
+Globs are relative to the package root. `--copy-include <glob>` (repeatable) replaces the config list for one run. An include glob never reaches into `node_modules`.
 
-Outside Git, scratch copies the tree recursively and skips `.git`, `node_modules` (linked), `mutants.out`, `.alchemy`, `dist`, `.turbo`, `coverage`, `.brain`, `.pi`, `.rift` and `.agent_sources`. A `dist`, `.turbo` or `coverage` tree that the sibling `package.json` names as an entry is still copied; inside `.alchemy`, only the named entry path is. The files being mutated and `copy.include` matches are copied from inside a skipped tree. A `package.json` that isn't a regular file counts as no manifest.
+`.git`, `.brain`, `.pi`, `.rift`, `.agent_sources`, `.agent-sources` and `mutants.out` are agent, VCS and report state, never test inputs. They are never copied, even when named by `copy.include` or holding a file under mutation.
+
+Outside Git, scratch copies the tree recursively and skips `.git`, `node_modules` (linked), `mutants.out`, `.alchemy`, `dist`, `.turbo`, `coverage`, `.brain`, `.pi`, `.rift` and `.agent_sources`. A `dist`, `.turbo` or `coverage` tree that the sibling `package.json` names as an entry is still copied; inside `.alchemy`, only the named entry path is. The files being mutated, `copy.include` matches and `.env*` files are copied from inside a skipped build tree; the walk that finds them never enters `node_modules`. A `package.json` that isn't a regular file counts as no manifest, and a build-tree name that is a regular file is skipped.
 
 At the start of a run, mutant.cafe prints the size of one copy to stderr, for example `Scratch copy per job: 412 files, 1834201 bytes (1.7 MiB); 4 jobs`. Multiply by the job count for the total.
 

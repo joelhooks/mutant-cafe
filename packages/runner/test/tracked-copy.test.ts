@@ -151,6 +151,62 @@ it.live("outside Git, a package.json directory beside dist means no manifest", (
   expect(yield* fs.exists(`${copied.path}/dist`)).toBe(false);
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
 
+it.live("outside Git, copies .env files from skipped build trees, keeps include globs out of node_modules and tolerates a dist file", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "untracked-edges-" });
+  yield* fs.makeDirectory(`${root}/dist/node_modules/pkg`, { recursive: true });
+  yield* fs.writeFileString(`${root}/dist/.env.test`, "FLAG=1");
+  yield* fs.writeFileString(`${root}/dist/bundle.js`, "export const bundle = 1;");
+  yield* fs.writeFileString(`${root}/dist/node_modules/pkg/index.js`, "export const pkg = 1;");
+  yield* fs.writeFileString(`${root}/keep.ts`, "export const keep = 1;");
+  const copied = yield* noGit(Scratch.use(scratch => scratch.acquire(root, { include: ["**/*.js"] })).pipe(Effect.provide(ScratchLive)));
+  expect(yield* fs.readFileString(`${copied.path}/dist/.env.test`)).toBe("FLAG=1");
+  expect(yield* fs.readFileString(`${copied.path}/dist/bundle.js`)).toBe("export const bundle = 1;");
+  expect(yield* fs.exists(`${copied.path}/dist/node_modules`)).toBe(false);
+  // A build-tree name can be a regular file; it is skipped, not walked.
+  const fileRoot = yield* fs.makeTempDirectoryScoped({ prefix: "untracked-dist-file-" });
+  yield* fs.writeFileString(`${fileRoot}/dist`, "not a directory");
+  yield* fs.writeFileString(`${fileRoot}/keep.ts`, "export const keep = 1;");
+  const plain = yield* noGit(Scratch.use(scratch => scratch.acquire(fileRoot, { include: ["**/*.js"] })).pipe(Effect.provide(ScratchLive)));
+  expect(yield* fs.readFileString(`${plain.path}/keep.ts`)).toBe("export const keep = 1;");
+  expect(yield* fs.exists(`${plain.path}/dist`)).toBe(false);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+it.live("a wildcard .alchemy entry copies only the files its pattern matches", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "tracked-alchemy-glob-" }));
+  yield* git(root, ["init", "--quiet"]);
+  yield* fs.makeDirectory(`${root}/.alchemy/out/sub`, { recursive: true });
+  yield* fs.writeFileString(`${root}/.gitignore`, ".alchemy/\n");
+  yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ exports: { "./out/*": "./.alchemy/out/*.js" } }));
+  yield* git(root, ["add", ".gitignore", "package.json"]);
+  yield* fs.writeFileString(`${root}/.alchemy/out/a.js`, "export const a = 1;");
+  yield* fs.writeFileString(`${root}/.alchemy/out/sub/b.js`, "export const b = 2;");
+  yield* fs.writeFile(`${root}/.alchemy/out/state.bin`, tenMegabytes);
+  const scratch = yield* Scratch.use(Effect.succeed).pipe(Effect.provide(ScratchLive));
+  for (const copied of [yield* scratch.acquire(root), yield* Effect.gen(function* () {
+    yield* fs.remove(`${root}/.git`, { recursive: true });
+    return yield* noGit(Scratch.use(scratch => scratch.acquire(root)).pipe(Effect.provide(ScratchLive)));
+  })]) {
+    expect(yield* fs.readFileString(`${copied.path}/.alchemy/out/a.js`)).toBe("export const a = 1;");
+    expect(yield* fs.readFileString(`${copied.path}/.alchemy/out/sub/b.js`)).toBe("export const b = 2;");
+    expect(yield* fs.exists(`${copied.path}/.alchemy/out/state.bin`)).toBe(false);
+  }
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+it.live("agent and VCS directories are never copied, even when kept or included", () => Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "tracked-hard-skip-" }));
+  yield* git(root, ["init", "--quiet"]);
+  yield* fs.makeDirectory(`${root}/.brain`, { recursive: true });
+  yield* fs.writeFileString(`${root}/.gitignore`, ".brain/\n");
+  yield* git(root, ["add", ".gitignore"]);
+  yield* fs.writeFileString(`${root}/.brain/note.ts`, "export const note = 1;");
+  const scratch = yield* Scratch.use(Effect.succeed).pipe(Effect.provide(ScratchLive));
+  const copied = yield* scratch.acquire(root, { files: [".brain/note.ts"], include: [".brain/**"] });
+  expect(yield* fs.exists(`${copied.path}/.brain`)).toBe(false);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
 const dependencies = decodeURIComponent(new URL("../../../fixtures/tagged-errors/node_modules", import.meta.url).pathname);
 it.live("runs a mutation on a Git fixture without copying its ignored state and prints the copy size once", () => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
