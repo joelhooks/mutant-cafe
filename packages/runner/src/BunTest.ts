@@ -484,7 +484,8 @@ export const selectBunRelatedTests = Effect.fn("BunTest.selectBunRelatedTests")(
         } else if (SOURCE_FILE_PATTERN.test(name)) {
           const text = yield* fs.readFileString(full).pipe(Effect.orElseSucceed(() => undefined));
           if (text === undefined) return false;
-          const code = moduleSource(text, /\.[jt]sx$/.test(name));
+          // Bun also accepts JSX in plain .js files.
+          const code = moduleSource(text, /\.(?:js|jsx|tsx)$/.test(name));
           if (code === undefined) return false;
           if (/\b(?:mock|require|createRequire|globalThis|global|window)\b|\bimport\s*\(|\b(?:import|from)\s*\//.test(code)) return false;
           sources.set(full, runtimeSpecifiers(code));

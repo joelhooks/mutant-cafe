@@ -208,7 +208,7 @@ it.live("selects related bun test files via static import graph", () =>
       expect(yield* selectBunRelatedTests(root, "src/a.ts"), text).toEqual(["./test/b.test.ts", "./test/other.test.ts"]);
       yield* fs.remove(`${root}/test/other.test.ts`);
     }
-    for (const ext of ["tsx", "jsx"]) {
+    for (const ext of ["tsx", "jsx", "js"]) {
       const banner = `${root}/src/Banner.${ext}`;
       yield* fs.writeFileString(banner, "export const Banner = () => <p>Don't panic</p>;");
       expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual(["./test/b.test.ts"]);
@@ -218,6 +218,12 @@ it.live("selects related bun test files via static import graph", () =>
       for (const body of [
         "<p>Don't panic</p>; export { a } from './a.ts';",
         "<p>Hello</p>; export { a } from './a.ts';",
+        "<p>Hello</p>; export { a } from './a.ts'; //'",
+        "<p>{globalThis.x}</p>",
+        "<p>{global.x}</p>",
+        "<p>{window.x}</p>",
+        "<p>{mock.module}</p>",
+        "<p>{createRequire(path)}</p>",
         "<div><p>Don't wait</p><button onClick={() => import('./a.ts')}>Load</button></div>",
         "<p>Don't {String(require('./a.ts').a)}</p>",
         "<p>Don't type /* here</p>;\nimport('./a.ts');\n/** doc */",
