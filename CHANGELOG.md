@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Scratch copies only what the run needs.** Each job used to copy ignored files too, so one 12 GB `.alchemy` state tree became 60 GB across four jobs in a RAM-backed `/tmp`. A copy now holds Git's tracked and untracked non-ignored files, ignored package entry trees, ignored `.env*` files and the mutated files. Tests that import an undeclared ignored generated file now fail the baseline, and the failure names the fix: add its glob to `copy.include` in `mutants.config.json`, or pass `--copy-include <glob>`. Ignored `.env*` files are found even inside an ignored directory. A package entry under `.alchemy` keeps only that entry path. Outside Git, scratch also skips `.alchemy`, `dist`, `.turbo` and `coverage`, except for mutated files and `copy.include` matches inside them. Each run prints one copy's file count and bytes at the start.
+
 ## 0.2.0
 
 - **New ID epoch.** Reset ID-keyed comparisons for this release. IDs change once. The same site and representative keep their ID across file filters, file order, trivia, and type-only edits to the target and its surroundings. Some type-only edits inside a wrapped body, such as method overloads or abstract members, can still change wrapper IDs. JSON lists and reports include `idEpoch`, `toolVersion`, and the diagnostic `typescriptVersion`. Old reports remain readable; don't join their IDs to this epoch. Thanks [@dallenpyrah](https://github.com/dallenpyrah) ([#7](https://github.com/joelhooks/mutant-cafe/pull/7)).

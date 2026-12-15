@@ -32,9 +32,19 @@ export interface ScratchDir {
   readonly path: string;
   /** Package-relative original-path links that are not mutation targets. */
   readonly linkedRoots?: ReadonlyArray<string>;
+  /** Regular files copied into this scratch tree; links are not counted. */
+  readonly copied?: { readonly files: number; readonly bytes: number };
   readonly apply: (mutant: Mutant) => Effect.Effect<void, ScratchError>;
   readonly revert: (mutant: Mutant) => Effect.Effect<void, ScratchError>;
   readonly poison?: (mutant: Mutant, signal: string, token: string) => Effect.Effect<void, ScratchError>;
+}
+
+/** Inputs scratch must copy even when Git ignores them, relative to the run root. */
+export interface ScratchKeep {
+  /** Exact files, such as the files under mutation. */
+  readonly files?: ReadonlyArray<string>;
+  /** Globs from `copy.include` or `--copy-include`. */
+  readonly include?: ReadonlyArray<string>;
 }
 
 export class Scratch extends Context.Service<
@@ -42,7 +52,7 @@ export class Scratch extends Context.Service<
   {
     /** Discover package-relative links without creating a scratch tree. */
     readonly inspect?: (root: string) => Effect.Effect<ReadonlyArray<string>, ScratchError>;
-    readonly acquire: (root: string) => Effect.Effect<ScratchDir, ScratchError, Scope.Scope>;
+    readonly acquire: (root: string, keep?: ScratchKeep) => Effect.Effect<ScratchDir, ScratchError, Scope.Scope>;
   }
 >()("mutant.cafe/Scratch") {}
 

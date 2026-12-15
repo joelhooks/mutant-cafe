@@ -17,6 +17,10 @@ import { markdownSummary } from "./Summary.ts";
 import { git, repositoryRoot, UsageError } from "./Git.ts";
 export { UsageError } from "./Git.ts";
 
+/** Scratch copies leave Git-ignored files behind; name the opt-in fix. */
+export const COPY_INCLUDE_HINT = "Scratch copies skip Git-ignored files. If tests need an ignored file (for example generated code), "
+  + "add its glob to copy.include in mutants.config.json or pass --copy-include <glob>.";
+
 export type Run = (config: RunConfig, mutants: ReadonlyArray<Mutant>) => Effect.Effect<RunReport,
   BaselineFailed | BaselineTimedOut | ScratchError | TestSpawnError | GenerationError | ReportWriteError,
   MutantSource | Scratch | TestRunner | Reporter | Path.Path>;
@@ -42,6 +46,7 @@ const flags = {
   timeoutMultiplier: Flag.Finite("timeout-multiplier").pipe(Flag.optional, Flag.withDescription("Baseline duration multiplier; default 5")),
   minimumTimeout: Flag.Finite("minimum-test-timeout").pipe(Flag.optional, Flag.withDescription("Minimum test timeout in seconds")),
   output: Flag.String("output").pipe(Flag.withDefault("mutants.out"), Flag.withDescription("Report directory; default mutants.out")),
+  copyInclude: Flag.String("copy-include").pipe(Flag.atLeast(0), Flag.withDescription("Copy ignored files matching this glob into each scratch job; repeatable; overrides copy.include")),
   tsconfig: Flag.String("tsconfig").pipe(Flag.withDefault("tsconfig.json"), Flag.withDescription("TypeScript project path; default tsconfig.json")),
 };
 
@@ -95,6 +100,7 @@ export const makeCommand = (options: {
     minimumTimeoutMs: Option.match(input.minimumTimeout, { onNone: () => fileConfig.minimumTimeoutMs ?? 20_000, onSome: (seconds) => Math.ceil(seconds * 1000) }),
     neverTimeoutMs: 1_000,
     outDir: input.output,
+    copyInclude: input.copyInclude.length > 0 ? input.copyInclude : fileConfig.copy?.include ?? [],
   }).pipe(Effect.mapError((error) => new UsageError({ message: String(error) })));
   if (config.jobs < 1 || config.timeoutMultiplier <= 0 || config.minimumTimeoutMs <= 0 || (config.timeoutMs !== undefined && config.timeoutMs <= 0) || (config.baselineTimeoutMs !== undefined && config.baselineTimeoutMs <= 0)) {
     return yield* new UsageError({ message: "Jobs and timeout values must be positive" });
@@ -165,7 +171,7 @@ export const makeCommand = (options: {
     Effect.catchTag("BaselineFailed", error => Effect.gen(function*() {
       const failed: RunReport = { ...metadata, schemaVersion: 2, tool: "mutant.cafe", root,
         baseline: { durationMs: 0, testCommand: error.command }, timeoutMs: config.timeoutMs ?? config.minimumTimeoutMs, results: [],
-        failure: `BaselineFailed: ${formatTestCommand(error.command)}\n${error.output.slice(-8000)}` };
+        failure: `BaselineFailed: ${formatTestCommand(error.command)}\n${error.output.slice(-8000)}\n${COPY_INCLUDE_HINT}` };
       yield* reporter.write(failed);
       if (!input.advisory) return yield* error;
       if (markdown === undefined) yield* Console.log("Advisory: baseline failed; would exit 4 without --advisory.");
@@ -197,7 +203,7 @@ export const runCli = Effect.fn("runCli")(function*(options: {
       yield* Console.error(error._tag === "ProgramLoadError" ? `${error.tsconfig}:\n${error.diagnostics.join("\n")}`
         : error._tag === "TestSpawnError" && error.kind === "vitest-version" ? error.message
         : error._tag === "BaselineTimedOut" || error._tag === "DuplicateMutantId" ? error.message
-        : error._tag === "BaselineFailed" ? `Baseline failed (${error.exitCode}): ${formatTestCommand(error.command)}\n${error.output.slice(-8000)}`
+        : error._tag === "BaselineFailed" ? `Baseline failed (${error.exitCode}): ${formatTestCommand(error.command)}\n${error.output.slice(-8000)}\n${COPY_INCLUDE_HINT}`
         : String(error));
       yield* Ref.set(code, errorExitCode(error));
     })),

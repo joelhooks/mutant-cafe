@@ -190,6 +190,9 @@ it.live("prints TypeScript diagnostics and a failed baseline command, retaining 
   expect(failed.code, failed.logs).toBe(4);
   expect(failed.logs).toContain("Baseline command:");
   expect(failed.logs).toContain("Baseline failed (1): vitest run");
+  // The failure names the opt-in fix for tests that read ignored files.
+  expect(failed.logs).toContain("--copy-include <glob>");
+  expect(failed.logs).toContain("copy.include in mutants.config.json");
   expect(failed.logs).toContain("broken original");
   const report = yield* Schema.decodeEffect(Schema.fromJsonString(RunReport))(yield* fs.readFileString(`${root}/mutants.out/outcomes.json`));
   expect(report.failure).toContain("launch.mjs run");
@@ -473,6 +476,20 @@ it.effect("flags win over config and timeout flags use seconds", () => Effect.ge
   expect(yield* invoke(root, ["--baseline-timeout", "0"], [])).toBe(1);
   yield* fs.writeFileString(`${root}/mutants.config.json`, '{"jobs":"bad"}');
   expect(yield* invoke(root, ["--list"], [])).toBe(1);
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
+
+it.effect("copy.include reaches the runner and --copy-include overrides it", () => Effect.gen(function*() {
+  const fs = yield* FileSystem.FileSystem;
+  const root = yield* project;
+  yield* fs.writeFileString(`${root}/mutants.config.json`, JSON.stringify({ copy: { include: ["private-generated/**"] } }));
+  const observed: Array<ReadonlyArray<string> | undefined> = [];
+  const run: Run = (config, mutants) => Effect.sync(() => {
+    observed.push(config.copyInclude);
+    return report(config.root, mutants);
+  });
+  yield* invoke(root, [], [mutant()], run);
+  yield* invoke(root, ["--copy-include", "gen/*.js", "--copy-include", "other/**"], [mutant()], run);
+  expect(observed).toEqual([["private-generated/**"], ["gen/*.js", "other/**"]]);
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)));
 
 it.effect("maps baseline failure, timeouts, unviable mutants and internal defects for CI", () => Effect.gen(function*() {
