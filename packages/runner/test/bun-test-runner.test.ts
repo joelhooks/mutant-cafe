@@ -6,9 +6,11 @@ import { expect, it } from "@effect/vitest";
 import { beforeEach } from "vitest";
 import { MutantSource, Reporter, TestRunner, type Mutant } from "@mutant-cafe/core";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { parseBunJunit, parseBunTestScript, readBunScript, selectBunRelatedTests } from "../src/BunTest.ts";
+import { executeBunTest, parseBunJunit, parseBunTestScript, readBunScript, selectBunRelatedTests } from "../src/BunTest.ts";
+import { ProcessInspector } from "../src/ProcessTree.ts";
 import { preflight } from "../src/Preflight.ts";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -38,6 +40,19 @@ it("only reads direct Bun commands and preserves filters after bare --bail", () 
   expect(parseBunTestScript("MUTANT_CAFE_PROCESS_TOKEN=x mutant_cafe_process_ledger=y NODE_OPTIONS=z BUN_OPTIONS=q OK=yes bun test").env).toEqual({ OK: "yes" });
   expect(parseBunTestScript("bun test -- --bail --timeout=100").args).toEqual(["--", "--bail", "--timeout=100"]);
   expect(parseBunTestScript("bun test --bail test/unit").args).toEqual(["test/unit"]);
+});
+
+it("keeps quoted shell symbols in patterns but rejects real shell syntax", () => {
+  expect(parseBunTestScript("bun test -t 'chosen|also'").args).toEqual(["-t", "chosen|also"]);
+  expect(parseBunTestScript(`bun test -t "a;b&c" --test-name-pattern='(x)<y>' -t "\\$1"`).args)
+    .toEqual(["-t", "a;b&c", "--test-name-pattern=(x)<y>", "-t", "$1"]);
+  expect(parseBunTestScript("bun test -t '$(not run)' -t 'a\nb'").args).toEqual(["-t", "$(not run)", "-t", "a\nb"]);
+  for (const script of [
+    "bun test -t chosen|also", "bun test | tee out.txt", "bun test -t 'a' | cat", "bun test; echo done",
+    "bun test && echo done", "bun test & wait", "bun test > out.txt", "bun test < in.txt", "(bun test)",
+    "bun test -t $(cat filter)", 'bun test -t "$(cat filter)"', "bun test -t `cat filter`", 'bun test -t "`cat filter`"',
+    "bun test -t 'unterminated", 'bun test -t "unterminated', "bun test\necho done",
+  ]) expect(parseBunTestScript(script), script).toEqual(parseBunTestScript());
 });
 
 it("consumes test-name patterns before interpreting controlled flags or the terminator", () => {
@@ -98,6 +113,25 @@ it("parses Bun JUnit XML timings and failure counts", () => {
   expect(parsed.testDurations).toEqual({ "test/math.test.ts": 25 });
 });
 
+it("decodes XML entities in JUnit file paths exactly once", () => {
+  const xml = `<testsuites tests="3" failures="0" skipped="0">
+  <testsuite name="a" file="test/a&amp;b.test.ts" time="0.1">
+    <testcase name="x" file="test/a&amp;b.test.ts" time="0.002" />
+  </testsuite>
+  <testsuite name="n" file="test/&#60;n&#x3E;&quot;&apos;.test.ts" time="0.2">
+    <testcase name="y" file="test/&#60;n&#x3E;&quot;&apos;.test.ts" time="0.003" />
+  </testsuite>
+  <testsuite name="d" file="test/&amp;lt;&amp;#38;&bogus;&#0;.test.ts" time="0.3">
+    <testcase name="z" file="test/&amp;lt;&amp;#38;&bogus;&#0;.test.ts" time="0.004" />
+  </testsuite>
+</testsuites>`;
+  const parsed = parseBunJunit(xml);
+  const files = ["test/a&b.test.ts", `test/<n>"'.test.ts`, "test/&lt;&#38;&bogus;&#0;.test.ts"];
+  expect(parsed.testFiles).toEqual(files);
+  expect(parsed.testFileDurations).toEqual({ [files[0]!]: 100, [files[1]!]: 200, [files[2]!]: 300 });
+  expect(parsed.testDurations).toEqual({ [files[0]!]: 2, [files[1]!]: 3, [files[2]!]: 4 });
+});
+
 it.live("default Vitest preflight still refuses Bun scripts", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -147,9 +181,60 @@ it.live("selects related bun test files via static import graph", () =>
     expect(yield* selectBunRelatedTests(root, "src/a.ts")).toEqual([]);
     yield* fs.remove(`${root}/lib`, { recursive: true });
     yield* fs.remove(`${root}/test/package.test.ts`);
+    for (const text of [
+      'import { a } from /* comment */ "../src/a.ts"',
+      'import /* comment */ "../src/a.ts"',
+      'import { type A, a } from "../src/a.ts"',
+      'import a, { type A } from "../src/a.ts"',
+      'import type, { a } from "../src/a.ts"',
+      'import type from "../src/a.ts"',
+      'import { type } from "../src/a.ts"',
+      'import { type as A } from "../src/a.ts"',
+      'import {} from "../src/a.ts"',
+      'import * as ns from "../src/a.ts"',
+      'export { a } from "../src/a.ts"',
+      'export { type A, a } from "../src/a.ts"',
+      'export * from "../src/a.ts"',
+      'export type T = number;\nimport { a } from "../src/a.ts"',
+      'const url = "http://example.test/*"; import { a } from "../src/a.ts"; // */',
+      'const re = /\\/\\/[/]/; import { a } from "../src/a.ts"',
+      'const half = 4 / 2; import { a } from "../src/a.ts"; const quarter = half / 2;',
+      'const t = `${`/*`}`; import { a } from "../src/a.ts"; // */',
+      '#!/usr/bin/env bun\nimport { a } from "../src/a.ts"',
+    ]) {
+      yield* fs.writeFileString(`${root}/test/other.test.ts`, text);
+      expect(yield* selectBunRelatedTests(root, "src/a.ts"), text).toEqual(["./test/b.test.ts", "./test/other.test.ts"]);
+      yield* fs.remove(`${root}/test/other.test.ts`);
+    }
+    // Type-only and commented-out imports never load the module at runtime,
+    // even when their specifier would otherwise force a full-suite fallback.
+    for (const text of [
+      'import type{ A } from "../src/a.ts"',
+      'const fake = "import \'../src/a.ts\'";',
+      'const fake = `import "../src/a.ts"`;',
+      'import type { A } from "../src/a.ts"',
+      'import type A from "../src/a.ts"',
+      'import type * as ns from "../src/a.ts"',
+      'import { type A } from "../src/a.ts"',
+      'import { type A, type B as C, } from "../src/a.ts"',
+      'import type {\n  A,\n  B,\n} from "../src/a.ts"',
+      'export type { A } from "../src/a.ts"',
+      'export type * from "../src/a.ts"',
+      'export type * as ns from "../src/a.ts"',
+      'export { type A } from "../src/a.ts"',
+      'import type { X } from "some-package"',
+      '// import { a } from "../src/a.ts"',
+      '/* import { a } from "../src/a.ts" */',
+      '/**\n * import "@/unresolved";\n * require("./x"); globalThis.mock\n */',
+      'const s = "not // a comment"; // import "../src/a.ts"',
+    ]) {
+      yield* fs.writeFileString(`${root}/test/other.test.ts`, text);
+      expect(yield* selectBunRelatedTests(root, "src/a.ts"), text).toEqual(["./test/b.test.ts"]);
+      yield* fs.remove(`${root}/test/other.test.ts`);
+    }
     for (const [file, text] of [
-      ["test/other.test.ts", 'import { a } from /* comment */ "../src/a.ts"'],
-      ["test/other.test.ts", 'import /* comment */ "../src/a.ts"'],
+      // Uncertain syntax forces a full-suite fallback.
+      ["test/other.test.ts", '`unterminated\n// import "@/unresolved"'],
       ["test/other.test.ts", 'console.log(globalThis.shared)'],
       ["test/other.test.ts", 'import { a } from "@/a"'],
       ["test/other.test.ts", 'mock.module("../src/a", () => ({}))'],
@@ -309,6 +394,110 @@ it.live.skipIf(!hasBun)("fails empty, skip-only and filtered-out Bun baselines",
       if (failure._tag === "BaselineFailed") expect(failure.output).toContain("Bun baseline ran no tests");
     }
   }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live.skipIf(!hasBun)("runs quoted regex alternation and decodes real JUnit paths containing &", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const runner = yield* TestRunner;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test -t 'chosen|also' --timeout=10000" } }));
+    yield* fs.writeFileString(`${root}/value.ts`, "export const value = 1;");
+    yield* fs.writeFileString(`${root}/a&b.test.ts`, [
+      'import { expect, test } from "bun:test"; import { value } from "./value";',
+      'test("chosen", () => expect(value).toBe(1));',
+      'test("also", () => {});',
+      'test("unwanted", () => { throw Error("unfiltered test ran"); });',
+    ].join("\n"));
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    yield* runner.open!(dir, false, false, 1, "bun");
+    const baseline = yield* runner.baseline(dir, undefined, 15_000);
+    expect(baseline.testCommand).toContain("chosen|also");
+    expect(Object.keys(baseline.testDurations ?? {})).toEqual(["a&b.test.ts"]);
+    const run = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript("bun test -t 'chosen|also'"), overallMs: 15_000, isBaseline: false });
+    expect(run.status).toBe("passed");
+    expect(run.testFiles).toEqual(["a&b.test.ts"]);
+    expect(Object.keys(run.testFileDurations ?? {})).toEqual(["a&b.test.ts"]);
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+// Post-exit cleanup of a leaked descendant stays within each inspection cap
+// but outlasts the whole run budget.
+const slowInspections = () => {
+  let calls = 0;
+  const real = ProcessInspector.defaultValue();
+  return { inspect: (args: ReadonlyArray<string>) => ++calls <= 3 ? Effect.sleep(1_200).pipe(Effect.andThen(real.inspect(args))) : real.inspect(args) };
+};
+const leakingTest = (body: string) => [
+  'import { spawn } from "node:child_process"; import { test } from "bun:test";',
+  `test("leaks", () => { spawn("sleep", ["30"], { stdio: "inherit", detached: true }).unref(); ${body} });`,
+].join("\n");
+
+it.live("includes Bun report setup in the execution deadline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const run = yield* executeBunTest({
+      dirPath: ".", targets: [], parsedScript: parseBunTestScript(), overallMs: 100, isBaseline: true,
+    }).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, makeTempDirectoryScoped: () => Effect.never }));
+    expect(run.status).toBe("timedOut");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!hasBun)("keeps a finished Bun verdict when post-exit cleanup outlasts the deadline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const warnings: Array<string> = [];
+    const original = yield* Console.Console;
+    const execute = () => executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript("bun test"), overallMs: 2_000, isBaseline: false })
+      .pipe(Effect.provideService(ProcessInspector, slowInspections()),
+        Effect.provideService(Console.Console, { ...original, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }));
+    yield* fs.writeFileString(`${root}/a.test.ts`, leakingTest(""));
+    const passed = yield* execute();
+    expect(passed.status).toBe("passed");
+    expect(passed.exitCode).toBe(0);
+    expect(passed.durationMs).toBeGreaterThanOrEqual(2_000);
+    expect(passed.output).toContain("Bun exited before the 2000ms deadline");
+    expect(passed.output).not.toContain("timed out");
+    expect(warnings).toEqual([]);
+    yield* fs.writeFileString(`${root}/a.test.ts`, leakingTest('throw Error("boom");'));
+    const failed = yield* execute();
+    expect(failed.status).toBe("failed");
+    expect(failed.exitCode).toBe(1);
+
+    // A Bun baseline is bounded by the run deadline alone, not by an outer one
+    // that would also count post-exit cleanup.
+    yield* fs.writeFileString(`${root}/a.test.ts`, leakingTest(""));
+    const runner = yield* TestRunner;
+    const dir = { path: root, apply: () => Effect.void, revert: () => Effect.void };
+    yield* runner.open!(dir, false, false, 1, "bun");
+    const baseline = yield* runner.baseline(dir, undefined, 2_000).pipe(Effect.provideService(ProcessInspector, slowInspections()));
+    expect(baseline.durationMs).toBeGreaterThanOrEqual(2_000);
+
+    // Hangs still time out, and their cleanup finishes before the result returns.
+    yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; test("hang", () => { while (true) {} });');
+    const hung = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript("bun test"), overallMs: 1_500, testTimeoutMs: 60_000, isBaseline: false });
+    expect(hung.status).toBe("timedOut");
+    expect(hung.exitCode).toBe(124);
+    expect(hung.output).toContain("Bun test timed out after 1500ms");
+  }).pipe(Effect.scoped, Effect.provide(TestRunnerLive), Effect.provide(NodeServices.layer)),
+  40_000,
+);
+
+it.live.skipIf(!hasBun)("drains output when a surviving descendant holds the pipes after Bun exits", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/a.test.ts`, leakingTest('console.log("spawned marker");'));
+    const started = performance.now();
+    const run = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript("bun test"), overallMs: 15_000, isBaseline: false });
+    expect(run.status).toBe("passed");
+    expect(run.output).toContain("spawned marker");
+    expect(run.output).not.toContain("deadline");
+    expect(performance.now() - started).toBeLessThan(12_000);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   30_000,
 );
 

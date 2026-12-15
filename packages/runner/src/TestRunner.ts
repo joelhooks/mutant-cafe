@@ -279,8 +279,12 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
         testFileDurations: run.testFileDurations, startupMs: run.startupMs, probeSupported: run.probeSupported,
         runnerModeReason: modeReason ?? (auto.has(dir.path) ? "Auto calibration pending" : "Cold execution; no warm session"),
         runnerMode: sessions.has(dir.path) && !warmDisabled && !auto.has(dir.path) ? "warm" as const : "cold" as const };
-    }, (effect, dir, _tsconfig?: string, timeoutMs = DEFAULT_BASELINE_TIMEOUT_MS) => effect.pipe(
-      Effect.timeout(timeoutMs), Effect.catchTag("TimeoutError", () => Effect.fail(baselineTimedOut(timeoutMs, lastCommands.get(dir.path) ?? []))))),
+    }, (effect, dir, _tsconfig?: string, timeoutMs = DEFAULT_BASELINE_TIMEOUT_MS) => Effect.suspend(() =>
+      // executeBunTest bounds ownership setup, startup and the run with this
+      // budget itself. An outer deadline here would also count post-exit
+      // cleanup and turn a finished Bun baseline into a timeout.
+      bunScripts.has(dir.path) ? effect : effect.pipe(
+        Effect.timeout(timeoutMs), Effect.catchTag("TimeoutError", () => Effect.fail(baselineTimedOut(timeoutMs, lastCommands.get(dir.path) ?? [])))))),
     calibrate: Effect.fn("TestRunner.calibrate")(function* (dir: ScratchDir, mutants: number, copies: number) {
       const primer = primers.get(dir.path) ?? primers.values().next().value;
       if (!primer || automaticMode !== "pending" || auto.size === 0 || warmDisabled) return {};
