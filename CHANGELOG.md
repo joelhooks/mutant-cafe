@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
+- **Upgrade note:** if a baseline now fails on a missing ignored file, add its glob to `copy.include` in `mutants.config.json`.
 - **Scratch copies only what the run needs.** Each job used to copy ignored files too, so one 12 GB `.alchemy` state tree became 60 GB across four jobs in a RAM-backed `/tmp`. A copy now holds Git's tracked and untracked non-ignored files, ignored package entry trees, ignored `.env*` files and the mutated files. Tests that import an undeclared ignored generated file now fail the baseline, and the failure names the fix: add its glob to `copy.include` in `mutants.config.json`, or pass `--copy-include <glob>`. Ignored `.env*` files are found even inside an ignored directory. A package entry under `.alchemy` keeps only that entry path. Outside Git, scratch also skips `.alchemy`, `dist`, `.turbo` and `coverage`, except for mutated files and `copy.include` matches inside them. Each run prints one copy's file count and bytes at the start.
 
 ## 0.2.0
