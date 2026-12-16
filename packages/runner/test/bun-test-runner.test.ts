@@ -2,6 +2,8 @@
 import { existsSync } from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous path join for Bun executable availability gate.
 import { join } from "node:path";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Start an unowned double-forked survivor outside Effect's child supervision.
+import { execFileSync } from "node:child_process";
 import { expect, it } from "@effect/vitest";
 import { beforeEach } from "vitest";
 import { MutantSource, Reporter, Scratch, TestRunner, TestSpawnError, type Mutant } from "@mutant-cafe/core";
@@ -209,6 +211,8 @@ it.live("selects related bun test files via static import graph", () =>
       'const obj = { return: 4 }; const half = obj?.// c\nreturn / 2; import { a } from "../src/a.ts"; const q = half / 2;',
       'class C { #of = 4; h = this.#of / 2; } import { a } from "../src/a.ts"; const q = 1 / 2;',
       'const q = [.../\'/.source]; import { a } from "../src/a.ts";',
+      // A bare contextual keyword followed by a slash with no closing slash on its line divides.
+      'const of = 4; const half = of / 2;\nimport { a } from "../src/a.ts";',
       '#!/usr/bin/env bun\nimport { a } from "../src/a.ts"',
     ]) {
       yield* fs.writeFileString(`${root}/test/other.test.ts`, text);
@@ -283,6 +287,10 @@ it.live("selects related bun test files via static import graph", () =>
     for (const [file, text] of [
       // Uncertain syntax forces a full-suite fallback.
       ["test/other.test.ts", '`unterminated\n// import "@/unresolved"'],
+      // A slash after a bare contextual keyword may be division or a regex.
+      ["test/other.test.ts", 'const of = 4; const half = of / 2; import { a } from "../src/a.ts"; const r = /"/;'],
+      ["test/other.test.ts", 'let await = 4; const h = await / 2; import { a } from "../src/a.ts"; const r = /"/;'],
+      ["test/other.test.ts", 'function* g() { yield /x/; } import { a } from "../src/a.ts"; const r = /"/;'],
       ["test/other.test.ts", 'console.log(globalThis.shared)'],
       ["test/other.test.ts", 'import { a } from "@/a"'],
       ["test/other.test.ts", 'mock.module("../src/a", () => ({}))'],
@@ -762,6 +770,26 @@ it.live.skipIf(!hasBun)("keeps an import after division by a keyword-named prope
   60_000,
 );
 
+it.live.skipIf(!hasBun)("falls back to the full suite when a slash after a bare contextual keyword could hide an import", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const a = 1;";
+    yield* fs.writeFileString(`${root}/a.ts`, original);
+    yield* fs.writeFileString(`${root}/direct.test.ts`, 'import "./a.ts"; import { test } from "bun:test"; test("direct", () => {});');
+    yield* fs.writeFileString(`${root}/bare.test.ts`, [
+      'import { test, expect } from "bun:test";',
+      'const of = 4; const half = of / 2; import { a } from "./a.ts"; const r = /"/;',
+      'test("bare", () => expect(a + half + r.source.length).toBe(4));',
+    ].join("\n"));
+    const report = yield* runBunMutants(root, [{ ...valueMutant("a.ts", original, "0"), functionName: "a" }]);
+    // Selecting only direct.test.ts would let the mutant survive.
+    expect(report.results.map(result => result.outcome)).toEqual(["caught"]);
+    expect(report.results[0]?.testCommand.some(arg => arg.endsWith(".test.ts"))).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
+  60_000,
+);
+
 // Records every ownership directory and can stall the preload write.
 const trackedFs = (fs: FileSystem.FileSystem, directories: Array<string>, stall: boolean): FileSystem.FileSystem => ({
   ...fs,
@@ -770,6 +798,9 @@ const trackedFs = (fs: FileSystem.FileSystem, directories: Array<string>, stall:
   }))),
   writeFileString: (file, data, options) => stall && file.endsWith("/register.mjs") ? Effect.never : fs.writeFileString(file, data, options),
 });
+// Scoped teardown for ledgers a degraded sweep deliberately keeps.
+const removeAllOnClose = (fs: FileSystem.FileSystem, directories: ReadonlyArray<string>) =>
+  Effect.addFinalizer(() => Effect.forEach(directories, directory => fs.remove(directory, { recursive: true }).pipe(Effect.ignore), { discard: true }));
 
 it.live.skipIf(!hasBun)("removes an ownership directory whose preload write is interrupted", () =>
   Effect.gen(function* () {
@@ -777,6 +808,8 @@ it.live.skipIf(!hasBun)("removes an ownership directory whose preload write is i
     const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
     yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; test("a", () => {});');
     const directories: Array<string> = [];
+    // The degraded sweep below keeps its ledger; remove it even if an assertion fails.
+    yield* removeAllOnClose(fs, directories);
     const run = yield* executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript(), overallMs: 500, isBaseline: false })
       .pipe(Effect.provideService(FileSystem.FileSystem, trackedFs(fs, directories, true)));
     expect(run.status).toBe("timedOut");
@@ -802,7 +835,6 @@ it.live.skipIf(!hasBun)("removes an ownership directory whose preload write is i
     expect(outcome).toBe("warning");
     expect(yield* fs.exists(`${directories[2]!}/pids.jsonl`)).toBe(true);
     expect(warnings.join("\n")).toContain("ownership ledger kept");
-    yield* fs.remove(directories[2]!, { recursive: true });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );
@@ -829,6 +861,11 @@ it.live.skipIf(!hasBun)("retires every scratch copy whose Bun cleanup could not 
     const acquired: Array<string> = [];
     const released: Array<string> = [];
     const warnings: Array<string> = [];
+    const ledgers: Array<string> = [];
+    // Registered before any run, so it closes after the runner: kept ledgers
+    // are removed even when an assertion below fails.
+    yield* removeAllOnClose(fs, ledgers);
+    const runner = TestRunnerLive.pipe(Layer.provide(Layer.succeed(FileSystem.FileSystem, trackedFs(fs, ledgers, false))));
     const console = yield* Console.Console;
     const pids = Effect.gen(function* () {
       const text = yield* fs.readFileString(`${outside}/pids`).pipe(Effect.orElseSucceed(() => ""));
@@ -843,7 +880,11 @@ it.live.skipIf(!hasBun)("retires every scratch copy whose Bun cleanup could not 
         Effect.tap(dir => Effect.sync(() => { acquired.push(dir.path); })),
         Effect.tap(dir => Effect.addFinalizer(() => Effect.sync(() => { released.push(dir.path); })))) }),
       Effect.provideService(ProcessInspector, { inspect: () => Effect.fail(new TestSpawnError({ command: ["ps"], message: "inspector unavailable" })) }),
-      Effect.provideService(Console.Console, { ...console, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }));
+      Effect.provideService(Console.Console, { ...console, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }),
+      Effect.provide(runner));
+    // Production keeps every degraded sweep's ledger for diagnosis.
+    expect(ledgers.length).toBeGreaterThanOrEqual(3);
+    for (const directory of ledgers) expect(yield* fs.exists(`${directory}/pids.jsonl`)).toBe(true);
     // Completed Bun verdicts stand; only reuse of the copy changes.
     expect(report.failure).toBeUndefined();
     expect(report.results.map(result => result.outcome)).toEqual(["missed", "caught"]);
@@ -857,6 +898,120 @@ it.live.skipIf(!hasBun)("retires every scratch copy whose Bun cleanup could not 
     const survivors = yield* pids;
     expect(survivors).toHaveLength(3);
     for (const pid of survivors) expect(() => process.kill(pid, 0)).not.toThrow();
+  }).pipe(Effect.scoped, Effect.provide(ScratchLive), Effect.provide(NodeServices.layer)),
+  60_000,
+);
+
+// A double fork with a token-free environment leaves no ledger row, PPID edge
+// or ownership label: only the scratch backstop can see the survivor.
+const unownedSurvivor = (cwd: string) =>
+  Number(execFileSync("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"], { cwd, encoding: "utf8", env: { PATH: process.env.PATH } }).trim());
+const captureWarnings = (warnings: Array<string>) => Effect.flatMap(Console.Console, console =>
+  Effect.succeed({ ...console, warn: (...args: ReadonlyArray<unknown>) => { warnings.push(args.join(" ")); } }));
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const killAllOnClose = (pids: () => Effect.Effect<ReadonlyArray<number>>) =>
+  Effect.addFinalizer(() => pids().pipe(Effect.flatMap(list => Effect.sync(() => {
+    for (const pid of list) try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+  }))));
+
+it.live.skipIf(process.platform !== "linux" && process.platform !== "darwin")("reports a live unowned scratch survivor without signalling it or changing the cleanup outcome", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const pid = unownedSurvivor(root);
+    yield* killAllOnClose(() => Effect.succeed([pid]));
+    const warnings: Array<string> = [];
+    const console = yield* captureWarnings(warnings);
+    const [outcome, survivors] = yield* Effect.scoped(Effect.gen(function* () {
+      const tree = yield* acquireProcessTree(root);
+      return [yield* tree.cleanup, yield* tree.unownedSurvivors] as const;
+    })).pipe(Effect.provideService(Console.Console, console));
+    // Vitest reuses its host on a clean sweep; the backstop finding stays separate.
+    expect(outcome).toBe("clean");
+    expect(survivors).toEqual([pid]);
+    expect(warnings.join("\n")).toContain(`unowned scratch-related process PIDs ${pid} survived; not signalled`);
+    expect(alive(pid)).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live.skipIf(!hasBun || (process.platform !== "linux" && process.platform !== "darwin"))("retires a Bun scratch copy holding an unowned survivor and keeps the verdict", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const outside = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    const original = "export const value = 1;";
+    yield* fs.writeFileString(`${root}/package.json`, JSON.stringify({ scripts: { test: "bun test" } }));
+    yield* fs.writeFileString(`${root}/value.ts`, original);
+    // Bun.spawn bypasses the node:child_process ledger hooks. Its own session
+    // escapes the Bun process-group kill, and once Bun exits no PPID edge,
+    // ledger row or ownership label remains.
+    yield* fs.writeFileString(`${root}/value.test.ts`, [
+      'import { appendFileSync } from "node:fs";',
+      'import { test, expect } from "bun:test"; import { value } from "./value.ts";',
+      'test("value", () => {',
+      '  const child = Bun.spawn(["sleep", "30"], { cwd: process.cwd(), env: { PATH: process.env.PATH }, stdio: ["ignore", "ignore", "ignore"], detached: true });',
+      '  child.unref();',
+      `  appendFileSync(${JSON.stringify(`${outside}/pids`)}, child.pid + "\\n");`,
+      '  expect(value).toBeGreaterThan(0);',
+      '});',
+    ].join("\n"));
+    const pids = () => fs.readFileString(`${outside}/pids`).pipe(Effect.orElseSucceed(() => ""),
+      Effect.map(text => text.split("\n").filter(Boolean).map(Number)));
+    yield* killAllOnClose(pids);
+    const warnings: Array<string> = [];
+    const console = yield* captureWarnings(warnings);
+    const report = yield* runBunMutants(root, [valueMutant("value.ts", original, "2")]).pipe(Effect.provideService(Console.Console, console));
+    expect(report.failure).toBeUndefined();
+    expect(report.results.map(result => result.outcome)).toEqual(["missed"]);
+    // Baseline and mutant copies each held a survivor and were retired.
+    expect(warnings.filter(line => line.includes("retiring scratch copy"))).toHaveLength(2);
+    const survivors = yield* pids();
+    expect(survivors).toHaveLength(2);
+    for (const pid of survivors) {
+      expect(warnings.join("\n")).toContain(`unowned scratch-related process PIDs ${pid} survived`);
+      expect(alive(pid)).toBe(true);
+    }
   }).pipe(Effect.scoped, Effect.provide(Layer.merge(ScratchLive, TestRunnerLive)), Effect.provide(NodeServices.layer)),
   60_000,
+);
+
+it.live.skipIf(!hasBun)("returns at the deadline while an uninterruptible ownership allocation finishes, then removes it", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped().pipe(Effect.flatMap(fs.realPath));
+    yield* fs.writeFileString(`${root}/a.test.ts`, 'import { test } from "bun:test"; test("a", () => {});');
+    const directories: Array<string> = [];
+    yield* removeAllOnClose(fs, directories);
+    const slow: FileSystem.FileSystem = { ...fs, makeTempDirectory: options => options?.prefix === "mutant-processes-"
+      ? Effect.sleep(1_000).pipe(Effect.andThen(fs.makeTempDirectory(options)), Effect.tap(directory => Effect.sync(() => { directories.push(directory); })), Effect.uninterruptible)
+      : fs.makeTempDirectory(options) };
+    const elapsed = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.gen(function* () {
+      const began = performance.now();
+      const value = yield* effect;
+      return [value, performance.now() - began] as const;
+    });
+    const [run, runMs] = yield* elapsed(executeBunTest({ dirPath: root, targets: [], parsedScript: parseBunTestScript(), overallMs: 200, isBaseline: false })
+      .pipe(Effect.provideService(FileSystem.FileSystem, slow)));
+    expect(run.status).toBe("timedOut");
+    expect(runMs).toBeLessThan(700);
+    const [bare, bareMs] = yield* elapsed(Effect.scoped(acquireProcessTree(root)).pipe(
+      Effect.provideService(FileSystem.FileSystem, slow), Effect.timeout(200), Effect.flip));
+    expect(bare._tag).toBe("TimeoutError");
+    expect(bareMs).toBeLessThan(700);
+    // Both abandoned allocations still arrive and are removed on arrival.
+    const settled = Effect.gen(function* () {
+      if (directories.length < 2) return false;
+      for (const directory of directories) if (yield* fs.exists(directory)) return false;
+      return true;
+    });
+    let removed = false;
+    for (let attempt = 0; attempt < 50 && !removed; attempt++) {
+      removed = yield* settled;
+      if (!removed) yield* Effect.sleep(100);
+    }
+    expect(directories).toHaveLength(2);
+    expect(removed).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
 );

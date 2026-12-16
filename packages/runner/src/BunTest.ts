@@ -317,6 +317,9 @@ function outputShowsCollectedTests(output: string): boolean {
 const REGEX_KEYWORDS = new Set([
   "return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await",
 ]);
+// Contextual keywords that are also valid binding names: `of / 2` divides a
+// variable named `of`, while `for (x of /re/)` starts a regex.
+const CONTEXTUAL_KEYWORDS = new Set(["of", "yield", "await"]);
 
 // Hide comments and literal text from the import scanner. Preserve module
 // specifiers and the executable expressions inside template literals.
@@ -405,6 +408,8 @@ function moduleSource(text: string, jsx: boolean): string | undefined {
         }
         // A regex literal cannot span lines, so this slash was division.
         if (text[j] === "/") {
+          // Either reading is possible and they blank different text.
+          if (CONTEXTUAL_KEYWORDS.has(prev)) return undefined;
           blank(i + 1, j);
           i = j + 1;
           prev = "\"";
@@ -676,8 +681,10 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
 
   // Cleanup must finish before the scratch copy is reused, but it never
   // changes the verdict of a Bun process that already exited. A degraded
-  // sweep is reported separately: the caller must retire this scratch copy.
-  const processCleanup = owned === undefined ? "clean" as const : yield* owned.cleanup;
+  // sweep, or a live unowned process the scratch backstop found, is reported
+  // separately: the caller must retire this scratch copy.
+  const processCleanup = owned === undefined ? "clean" as const
+    : (yield* owned.cleanup) === "warning" || (yield* owned.unownedSurvivors).length > 0 ? "warning" as const : "clean" as const;
   const exitCode = exited ?? 124;
   const rawStatus = exited === undefined ? ("timedOut" as const) : exited === 0 ? ("passed" as const) : ("failed" as const);
   if (exited === undefined) {

@@ -62,7 +62,7 @@ export const TestRunnerLive = Layer.effect(TestRunner, Effect.gen(function* () {
       });
       if (run.processCleanup === "warning") {
         retired.add(dir.path);
-        yield* Console.warn(`Warning: retiring scratch copy ${dir.path}; an owned Bun test process may have survived cleanup`);
+        yield* Console.warn(`Warning: retiring scratch copy ${dir.path}; a Bun test process may have survived cleanup`);
       }
       // Bun has no reachability probe. A full-suite pass cannot prove the file was loaded.
       const fallback = file !== undefined && targets.length === 0;
