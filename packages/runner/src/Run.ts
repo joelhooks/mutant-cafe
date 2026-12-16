@@ -55,12 +55,16 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     ...(state.failure === undefined ? {} : { failure: state.failure._tag === "BaselineTimedOut" ? `BaselineTimedOut: ${state.failure.message}` : state.failure._tag === "BaselineFailed" ? `${state.failure._tag}: ${formatTestCommand(state.failure.command)}\n${state.failure.output.slice(-8000)}` : String(state.failure) })
   }).report;
   const capture = <A, R>(effect: Effect.Effect<A, RunError, R>) => Effect.result(effect);
+  // A copy whose owned test process may have survived cleanup is never leased
+  // again. The pool replaces it; the old copy is released with its last lease.
+  const retire = (pool: Pool.Pool<ScratchDir, ScratchError>, dir: ScratchDir) => tests.retired === undefined ? Effect.void
+    : tests.retired(dir).pipe(Effect.flatMap(retired => retired ? Pool.invalidate(pool, dir) : Effect.void));
   const copying = createEffectLogic(({ input }: { input: ReadonlyArray<Mutant> }) => capture(Effect.gen(function* () {
     // Mutated files must be in every copy, even when Git ignores them.
     const keep = [...new Set(input.map(mutant => mutant.file))];
     const acquire = Effect.gen(function* () {
       const dir = yield* scratch.acquire(config.root, { files: keep, include: config.copyInclude ?? [] });
-      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input.length);
+      if (tests.open) yield* tests.open(dir, config.cold ?? false, config.warm ?? false, input.length, config.runner);
       return dir;
     }).pipe(Effect.mapError(error => error._tag === "ScratchError" ? error : new ScratchError({ operation: "warm runner", path: config.root, message: String(error) })));
     const pool = yield* Pool.make({ acquire, size: jobs }).pipe(
@@ -76,7 +80,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     if (input === undefined) return yield* Effect.die("Missing scratch pool");
     const baseline = yield* Effect.scoped(Effect.gen(function* () {
       const dir = yield* Pool.get(input.value);
-      return yield* tests.baseline(dir, path.isAbsolute(config.tsconfig) ? path.relative(config.root, config.tsconfig) : config.tsconfig, config.baselineTimeoutMs);
+      return yield* tests.baseline(dir, path.isAbsolute(config.tsconfig) ? path.relative(config.root, config.tsconfig) : config.tsconfig, config.baselineTimeoutMs)
+        .pipe(Effect.ensuring(retire(input.value, dir)));
     }));
     return { baseline, timeoutMs: config.timeoutMs ?? Math.max(config.minimumTimeoutMs, Math.ceil(config.timeoutMultiplier * baseline.durationMs)) };
   })));
@@ -102,7 +107,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
     // stream so oracle work overlaps native test processes. Auto preflight is
     // concurrent too, and reports rejected candidates as soon as they finish.
     const preReported = new Set<string>();
-    if (!config.cold && !config.warm && tests.calibrate) yield* Effect.forEach(pending, mutant => Effect.gen(function* () {
+    const autoVitest = config.runner !== "bun" && !config.cold && !config.warm;
+    if (autoVitest && tests.calibrate) yield* Effect.forEach(pending, mutant => Effect.gen(function* () {
       const viability = yield* source.checkViable(mutant);
       viabilityById.set(mutant.id, viability);
       if (viability.analysisFailed) { preReported.add(mutant.id); yield* input.skip(viability.analysisFailed); }
@@ -141,7 +147,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       }
     }
     const calibrate = tests.calibrate;
-    if (calibrate) {
+    if (config.runner !== "bun" && calibrate) {
       const testable = pending.filter(mutant => {
         const file = path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file;
         return viabilityById.get(mutant.id)?.viable && !unreachable.has(file) && !unreliableFor(baseline, file).length;
@@ -153,7 +159,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       baseline = { ...baseline, ...selected };
       yield* input.updateBaseline(baseline);
     }
-    if (!config.cold && !config.warm) yield* Console.warn(`Vitest auto mode: ${baseline.runnerMode ?? "cold"}; ${baseline.runnerModeReason ?? "Cold execution; no warm session"}`);
+    if (autoVitest) yield* Console.warn(`Vitest auto mode: ${baseline.runnerMode ?? "cold"}; ${baseline.runnerModeReason ?? "Cold execution; no warm session"}`);
     // Measure the original related selection once per file before applying any
     // mutant. Slow unrelated tests must not manufacture a caught never mutant.
     const neverBudgets = new Map<string, number>();
@@ -169,7 +175,8 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
       while (originalTimeouts.has(probeTimeout)) probeTimeout++;
       const measured = yield* Effect.scoped(Effect.gen(function* () {
         const dir = yield* Pool.get(dirs);
-        return yield* tests.runRelated(dir, path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file, input.state.timeoutMs, probeTimeout);
+        return yield* tests.runRelated(dir, path.isAbsolute(mutant.file) ? path.relative(config.root, mutant.file) : mutant.file, input.state.timeoutMs, probeTimeout)
+          .pipe(Effect.ensuring(retire(dirs, dir)));
       }));
       if (measured.status === "timedOut") return yield* new BaselineTimedOut({ timeoutMs: input.state.timeoutMs, command: measured.command,
         message: `Clean related probe exceeded ${input.state.timeoutMs / 1000} seconds. Increase --timeout for a longer probe.` });
@@ -231,7 +238,7 @@ export const runMutants = Effect.fn("Runner.runMutants")(function* (
             yield* dir.revert(mutant);
             if (tests.invalidate) yield* tests.invalidate(dir, localFile);
           }).pipe(Effect.orDie)
-        );
+        ).pipe(Effect.ensuring(retire(dirs, dir)));
         const selectedIssues = unreliableFor(input.state.baseline, localFile, run.testFiles);
         const result: MutantResult = {
           mutant,
