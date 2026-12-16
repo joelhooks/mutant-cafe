@@ -8,7 +8,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { runtimeArgs } from "./RuntimeArgs.ts";
-import { acquireProcessTree, type OwnedProcessTree } from "./ProcessTree.ts";
+import { acquireProcessTree, scopedProcessDirectory, type OwnedProcessTree } from "./ProcessTree.ts";
 
 const TEST_FILE_PATTERN = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
 const SOURCE_FILE_PATTERN = /\.[cm]?[jt]sx?$/;
@@ -600,7 +600,7 @@ export const executeBunTest = Effect.fn("BunTest.execute")(function* (options: E
   // One deadline covers ownership setup, startup and the test run itself.
   const child = Effect.gen(function* () {
     const bunBin = yield* resolveBunExecutable();
-    const reportDir = yield* fs.makeTempDirectoryScoped({ prefix: "mutant-bun-" }).pipe(
+    const reportDir = yield* scopedProcessDirectory(fs, "mutant-bun-").pipe(
       Effect.mapError((error) => new TestSpawnError({ command: [bunBin, "test"], message: String(error) })),
     );
     junitPath = path.join(reportDir, "junit.xml");

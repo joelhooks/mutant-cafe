@@ -494,11 +494,27 @@ const leakingTest = (body: string) => [
 it.live("includes Bun report setup in the execution deadline", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    let allocated: string | undefined;
+    const slow = () => Effect.sleep(1_000).pipe(
+      Effect.andThen(fs.makeTempDirectory({ directory: root, prefix: "mutant-bun-" })),
+      Effect.tap(directory => Effect.sync(() => { allocated = directory; })),
+      Effect.uninterruptible);
+    const started = performance.now();
     const run = yield* executeBunTest({
-      dirPath: ".", targets: [], parsedScript: parseBunTestScript(), overallMs: 100, isBaseline: true,
-    }).pipe(Effect.provideService(FileSystem.FileSystem, { ...fs, makeTempDirectoryScoped: () => Effect.never }));
+      dirPath: root, targets: [], parsedScript: parseBunTestScript(), overallMs: 200, isBaseline: true,
+    }).pipe(Effect.provideService(FileSystem.FileSystem, {
+      ...fs,
+      makeTempDirectory: options => options?.prefix === "mutant-bun-" ? slow() : fs.makeTempDirectory(options),
+      makeTempDirectoryScoped: () => Effect.acquireRelease(slow(), dir => fs.remove(dir, { recursive: true }).pipe(Effect.orDie)),
+    }));
     expect(run.status).toBe("timedOut");
+    expect(performance.now() - started).toBeLessThan(700);
+    for (let i = 0; i < 50 && (!allocated || (yield* fs.exists(allocated))); i++) yield* Effect.sleep(100);
+    expect(allocated).toBeDefined();
+    expect(yield* fs.exists(allocated!)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  10_000,
 );
 
 it.live.skipIf(!hasBun)("keeps a finished Bun verdict when post-exit cleanup outlasts the deadline", () =>

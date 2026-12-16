@@ -161,6 +161,28 @@ interface CleanupState {
   readonly failure: string | undefined;
 }
 
+// A slow mkdtemp must not hold up a test deadline. Only the wait is
+// interruptible. Either the scope owns the directory or a detached cleanup
+// removes it on arrival. An ownership sweep can retain its ledger for diagnosis.
+export function scopedProcessDirectory(
+  fs: FileSystem.FileSystem,
+  prefix: string,
+  shouldRemove: (directory: string) => Effect.Effect<boolean> = () => Effect.succeed(true),
+) {
+  const remove = (directory: string) => fs.remove(directory, { recursive: true }).pipe(
+    Effect.interruptible, Effect.timeout(2000),
+    Effect.catch(error => Console.warn(`Warning: cannot remove temporary directory ${directory}: ${error.message}`)));
+  return Effect.uninterruptibleMask(restore => Effect.gen(function* () {
+    const allocation = yield* Effect.forkDetach(fs.makeTempDirectory({ prefix }));
+    const allocated = yield* restore(Fiber.await(allocation)).pipe(Effect.onInterrupt(() => Fiber.await(allocation).pipe(
+      Effect.flatMap(exit => Exit.isSuccess(exit) ? remove(exit.value) : Effect.void), Effect.forkDetach, Effect.asVoid)));
+    const directory = yield* allocated;
+    yield* Effect.addFinalizer(() => shouldRemove(directory).pipe(
+      Effect.flatMap(clean => clean ? remove(directory) : Effect.void)));
+    return directory;
+  }));
+}
+
 export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (scratch?: string, onBackstop?: (durationMs: number) => void, processesSince?: number) {
   const fs = yield* FileSystem.FileSystem;
   const bun = process.versions.bun !== undefined;
@@ -172,24 +194,12 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
   type Outcome = "clean" | "warning";
   // Assigned once the sweep exists. Until then no owned process was spawned.
   let release: Effect.Effect<Outcome> = Effect.succeed("clean");
-  const remove = (directory: string) => fs.remove(directory, { recursive: true }).pipe(Effect.interruptible, Effect.timeout(2000),
-    Effect.catch(error => Console.warn(`Warning: cannot remove process ledger directory: ${error.message}`)));
-  // Allocation and its removal are registered atomically: an interrupt during
-  // the preload writes below must not leak the directory or its live ledger.
-  // A degraded sweep keeps the ledger for diagnosis. The allocation itself may
-  // be uninterruptible, so it runs detached: a caller's deadline abandons the
-  // wait promptly, and a directory created afterwards is removed on arrival.
-  const directory = yield* Effect.uninterruptibleMask(restore => Effect.gen(function* () {
-    const allocation = yield* Effect.forkDetach(fs.makeTempDirectory({ prefix: "mutant-processes-" }));
-    const allocated = yield* restore(Fiber.await(allocation)).pipe(Effect.onInterrupt(() => Fiber.await(allocation).pipe(
-      Effect.flatMap(exit => Exit.isSuccess(exit) ? remove(exit.value) : Effect.void), Effect.forkDetach, Effect.asVoid)));
-    const directory = yield* allocated.pipe(Effect.mapError(acquisitionError("<unallocated ownership preload>")));
-    liveLedgers.add(`${directory}/pids.jsonl`);
-    yield* Effect.addFinalizer(() => Effect.suspend(() => release).pipe(
-      Effect.flatMap(outcome => outcome === "clean" ? remove(directory) : Effect.void),
-      Effect.ensuring(Effect.sync(() => { liveLedgers.delete(`${directory}/pids.jsonl`); }))));
-    return directory;
-  }));
+  const directory = yield* scopedProcessDirectory(fs, "mutant-processes-", dir =>
+    Effect.suspend(() => release).pipe(
+      Effect.map(outcome => outcome === "clean"),
+      Effect.ensuring(Effect.sync(() => { liveLedgers.delete(`${dir}/pids.jsonl`); })))
+  ).pipe(Effect.mapError(acquisitionError("<unallocated ownership preload>")));
+  liveLedgers.add(`${directory}/pids.jsonl`);
   const ledger = `${directory}/pids.jsonl`;
   const script = `${directory}/register.mjs`;
   const token = yield* Effect.sync(randomUUID);
