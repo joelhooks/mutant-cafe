@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+- Tests can import their package's own JSON and other static exports without making the TypeScript mutants they cover unreliable. Imports that resolve to built JavaScript still make affected mutants unreliable. The diagnostic names the export and file and tells you how to fix it.
+- True and false mutations of type guards keep the predicate on the original function signature. Explicit and inferred predicates keep narrowing at their call sites, so the mutants compile and can be scored.
+- Run `mutant-cafe --project-root packages/my-package` from a monorepo root to use that package's Vitest config and working directory. Without the flag, the current directory still applies.
+
 ## 0.3.0
 
 - **Upgrade note:** if a baseline now fails on a missing ignored file, add its glob to `copy.include` in `mutants.config.json`.
