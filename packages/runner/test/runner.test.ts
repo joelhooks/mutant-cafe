@@ -151,6 +151,22 @@ describe("real vitest mutation runs", () => {
       expect(yield* preflight(dir.path)).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }
+  it.live("scores a TypeScript mutation when the same test imports a JSON self-export", () => Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* selectionFixture;
+    yield* fs.makeDirectory(`${dir.path}/dist`);
+    yield* fs.writeFileString(`${dir.path}/package.json`, JSON.stringify({ name: "self-asset-fixture", type: "module", exports: { "./values.json": "./dist/values.json" } }));
+    yield* fs.writeFileString(`${dir.path}/dist/values.json`, '{"expected":true}');
+    const original = "export const value = () => true;";
+    yield* fs.writeFileString(`${dir.path}/src/value.ts`, original);
+    yield* fs.writeFileString(`${dir.path}/test/value.test.ts`, 'import { it, expect } from "vitest"; import vector from "self-asset-fixture/values.json"; import { value } from "../src/value.ts"; it("checks the vector", () => expect(value()).toBe(vector.expected));');
+    const startOffset = original.indexOf("true");
+    const item = { ...mutation(original, "asset-self", ""), file: "src/value.ts", replacement: { startOffset, endOffset: startOffset + 4, text: "false" } };
+    const report = yield* withPorts(runMutants({ ...config(dir.path), cold: true }, Stream.make(item)), []);
+    expect(report.baseline.unreliable).toEqual([]);
+    expect(report.results.map(result => result.outcome)).toEqual(["caught"]);
+  }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
+
   for (const output of ["dist", "compiled"]) {
     it.live(`marks package self-imports of ${output} output unreliable`, () => Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -166,8 +182,9 @@ describe("real vitest mutation runs", () => {
       const report = yield* withPorts(runMutants(config(dir.path), Stream.make(item)), []);
       expect(report.results[0]?.outcome).toBe("unreliable");
       expect(report.baseline.durationMs).toBeGreaterThan(0);
-      expect(report.results[0]?.diagnostics.join("\n")).toContain(`${output}/index.js`);
-      expect(report.results[0]?.diagnostics.join("\n")).toContain("built output");
+      expect(report.results[0]?.diagnostics.join("\n")).toContain(
+        `test/value.test.ts imports self-built-fixture from built output ${output}/index.js. Vitest is testing built code, not mutated TypeScript source (source mapping unavailable). Fix: make Vitest resolve self-built-fixture to its TypeScript source.`,
+      );
       expect(yield* fs.readFileString(`${dir.path}/src/value.ts`)).toBe(original);
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }
