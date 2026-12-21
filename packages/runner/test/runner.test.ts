@@ -77,6 +77,45 @@ describe("real vitest mutation runs", () => {
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }
 
+  it.live("compiles and scores both boolean replacements for explicit and inferred predicates", () => Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* selectionFixture;
+    yield* fs.writeFileString(`${dir.path}/tsconfig.json`, '{"compilerOptions":{"module":"NodeNext","strict":true,"target":"ESNext","noEmit":true},"include":["src"]}');
+    yield* fs.writeFileString(`${dir.path}/src/predicate.ts`, `
+      export function isText(current: unknown): current is string { return typeof current === "string"; }
+      export const isNumber = (current: unknown) => typeof current === "number";
+      export const isFlag: (current: unknown) => boolean = current => typeof current === "boolean";
+      export function label(current: unknown): string {
+        if (isText(current)) return current.toUpperCase();
+        if (isNumber(current)) return current.toFixed(1);
+        return "unknown";
+      }
+    `);
+    yield* fs.writeFileString(`${dir.path}/test/predicate.test.ts`, `
+      import { it, expect } from "vitest";
+      import { isText, isNumber, isFlag } from "../src/predicate.ts";
+      it("accepts and rejects values", () => {
+        expect([isText("yes"), isText(3)]).toEqual([true, false]);
+        expect([isNumber(3), isNumber("no")]).toEqual([true, false]);
+        expect([isFlag(true), isFlag(null)]).toEqual([true, false]);
+      });
+    `);
+    const functionFilter = ["isText", "isNumber", "isFlag"];
+    const input = { ...config(dir.path), functionFilter, cold: true };
+    const source = makeMutantSource(makeTypeScriptOracle());
+    const items = yield* Stream.runCollect(source.generate(input));
+    for (const name of functionFilter) {
+      expect(items.filter(item => item.functionName === name).map(item => item.description.split(" ").at(-1)).sort(), name).toEqual(["false", "true"]);
+    }
+    for (const item of items) {
+      expect(yield* source.checkViable(item), item.description).toEqual({ viable: true, diagnostics: [] });
+      expect(item.replacement.text).not.toContain("(():");
+      if (item.functionName === "isFlag") expect(item.replacement.text).toContain("(current): current is boolean =>");
+    }
+    const report = yield* withPorts(runMutants(input, Stream.fromIterable(items)), [], source);
+    expect(report.results.map(result => result.outcome)).toEqual(items.map(() => "caught"));
+  }).pipe(Effect.scoped, Effect.provide(live)), 40_000);
+
   it.effect("records a real compiler viability hole without creating an unviable outcome", () => Effect.gen(function* () {
     const source = makeMutantSource(makeTypeScriptOracle());
     const input = { ...config(root), tsconfig: "../../packages/engine/test/fixtures/honesty/tsconfig.json", include: ["**/viability.ts"] };
