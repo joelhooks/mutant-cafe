@@ -22,6 +22,8 @@ export interface MutableFunction {
   readonly name: string;
   readonly returnType: string;
   readonly displayReturnType: string;
+  /** The predicate belongs to the original signature. Its inferred form needs an explicit annotation when the body changes. */
+  readonly predicate?: { readonly startOffset: number; readonly prefix: string };
   readonly equivalentValues: ReadonlyArray<string>;
   readonly skipReason?: string;
   readonly notices?: ReadonlyArray<string>;

@@ -77,6 +77,45 @@ describe("real vitest mutation runs", () => {
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }
 
+  it.live("compiles and scores both boolean replacements for explicit and inferred predicates", () => Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* selectionFixture;
+    yield* fs.writeFileString(`${dir.path}/tsconfig.json`, '{"compilerOptions":{"module":"NodeNext","strict":true,"target":"ESNext","noEmit":true},"include":["src"]}');
+    yield* fs.writeFileString(`${dir.path}/src/predicate.ts`, `
+      export function isText(current: unknown): current is string { return typeof current === "string"; }
+      export const isNumber = (current: unknown) => typeof current === "number";
+      export const isFlag: (current: unknown) => boolean = current => typeof current === "boolean";
+      export function label(current: unknown): string {
+        if (isText(current)) return current.toUpperCase();
+        if (isNumber(current)) return current.toFixed(1);
+        return "unknown";
+      }
+    `);
+    yield* fs.writeFileString(`${dir.path}/test/predicate.test.ts`, `
+      import { it, expect } from "vitest";
+      import { isText, isNumber, isFlag } from "../src/predicate.ts";
+      it("accepts and rejects values", () => {
+        expect([isText("yes"), isText(3)]).toEqual([true, false]);
+        expect([isNumber(3), isNumber("no")]).toEqual([true, false]);
+        expect([isFlag(true), isFlag(null)]).toEqual([true, false]);
+      });
+    `);
+    const functionFilter = ["isText", "isNumber", "isFlag"];
+    const input = { ...config(dir.path), functionFilter, cold: true };
+    const source = makeMutantSource(makeTypeScriptOracle());
+    const items = yield* Stream.runCollect(source.generate(input));
+    for (const name of functionFilter) {
+      expect(items.filter(item => item.functionName === name).map(item => item.description.split(" ").at(-1)).sort(), name).toEqual(["false", "true"]);
+    }
+    for (const item of items) {
+      expect(yield* source.checkViable(item), item.description).toEqual({ viable: true, diagnostics: [] });
+      expect(item.replacement.text).not.toContain("(():");
+      if (item.functionName === "isFlag") expect(item.replacement.text).toContain("(current): current is boolean =>");
+    }
+    const report = yield* withPorts(runMutants(input, Stream.fromIterable(items)), [], source);
+    expect(report.results.map(result => result.outcome)).toEqual(items.map(() => "caught"));
+  }).pipe(Effect.scoped, Effect.provide(live)), 40_000);
+
   it.effect("records a real compiler viability hole without creating an unviable outcome", () => Effect.gen(function* () {
     const source = makeMutantSource(makeTypeScriptOracle());
     const input = { ...config(root), tsconfig: "../../packages/engine/test/fixtures/honesty/tsconfig.json", include: ["**/viability.ts"] };
@@ -151,6 +190,22 @@ describe("real vitest mutation runs", () => {
       expect(yield* preflight(dir.path)).toEqual([]);
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }
+  it.live("scores a TypeScript mutation when the same test imports a JSON self-export", () => Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* selectionFixture;
+    yield* fs.makeDirectory(`${dir.path}/dist`);
+    yield* fs.writeFileString(`${dir.path}/package.json`, JSON.stringify({ name: "self-asset-fixture", type: "module", exports: { "./values.json": "./dist/values.json" } }));
+    yield* fs.writeFileString(`${dir.path}/dist/values.json`, '{"expected":true}');
+    const original = "export const value = () => true;";
+    yield* fs.writeFileString(`${dir.path}/src/value.ts`, original);
+    yield* fs.writeFileString(`${dir.path}/test/value.test.ts`, 'import { it, expect } from "vitest"; import vector from "self-asset-fixture/values.json"; import { value } from "../src/value.ts"; it("checks the vector", () => expect(value()).toBe(vector.expected));');
+    const startOffset = original.indexOf("true");
+    const item = { ...mutation(original, "asset-self", ""), file: "src/value.ts", replacement: { startOffset, endOffset: startOffset + 4, text: "false" } };
+    const report = yield* withPorts(runMutants({ ...config(dir.path), cold: true }, Stream.make(item)), []);
+    expect(report.baseline.unreliable).toEqual([]);
+    expect(report.results.map(result => result.outcome)).toEqual(["caught"]);
+  }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
+
   for (const output of ["dist", "compiled"]) {
     it.live(`marks package self-imports of ${output} output unreliable`, () => Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -166,8 +221,9 @@ describe("real vitest mutation runs", () => {
       const report = yield* withPorts(runMutants(config(dir.path), Stream.make(item)), []);
       expect(report.results[0]?.outcome).toBe("unreliable");
       expect(report.baseline.durationMs).toBeGreaterThan(0);
-      expect(report.results[0]?.diagnostics.join("\n")).toContain(`${output}/index.js`);
-      expect(report.results[0]?.diagnostics.join("\n")).toContain("built output");
+      expect(report.results[0]?.diagnostics.join("\n")).toContain(
+        `test/value.test.ts imports self-built-fixture from built output ${output}/index.js. Vitest is testing built code, not mutated TypeScript source (source mapping unavailable). Fix: make Vitest resolve self-built-fixture to its TypeScript source.`,
+      );
       expect(yield* fs.readFileString(`${dir.path}/src/value.ts`)).toBe(original);
     }).pipe(Effect.scoped, Effect.provide(live)), 20_000);
   }

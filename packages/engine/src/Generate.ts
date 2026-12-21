@@ -11,6 +11,13 @@ export function* generateFunction(fn: MutableFunction): Generator<Mutant, string
   if (issue) return issue;
   const api = fn.api;
   const candidate = (genre: Genre, expression: string, value: Value = { text: "", synthetic: false }, description = expression, runtimeExpression = expression, original?: unknown): Mutant => {
+    if (fn.predicate) {
+      // Only the original signature can name its guarded parameter (or this).
+      const { startOffset, prefix } = fn.predicate;
+      const body = fn.block ? `{ return ${expression}; }` : `(${expression})`;
+      const mutant = makeMutant(fn, genre, body, value.synthetic, description, runtimeExpression, original, value.text || undefined);
+      return { ...mutant, replacement: { startOffset, endOffset: fn.endOffset, text: prefix + body } };
+    }
     // A return annotation on the inner function preserves the public inferred
     // contract, even when this replacement only produces never or Option<never>.
     const pinned = `((): ${fn.returnType} => (${expression}))()`;

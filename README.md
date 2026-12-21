@@ -34,7 +34,13 @@ It mutates internal functions by default, including `Effect.fn` and `Effect.fnUn
 
 Value synthesis includes branded strings and numbers, empty sets and maps, anonymous objects with cycled literal fields, and every assignable parameter as an identity replacement, named by the parameter. Boolean and literal unions with up to eight members are exhaustive, excluding an obvious original constant. Swallow mutants enumerate recoveries only for genuinely finite success types with at most four members, including both booleans. Numbers, strings, structs, Json and larger finite sets use one representative per error tag. Larger or recursive shapes have at most six synthesized representatives per function and genre, plus `undefined` when present. For `Schema.Json`, these are `null`, `""`, `0`, `false`, `[]` and `{}`. Capped tagged unions keep the original body's discriminant first, with fields emptied, then other variants in declaration order. Synthesis stops beyond depth four or 2 KiB of printed value text and records the bound. Assignable-parameter identities are separate from the literal cap. Values differing only by `as const` or redundant parentheses generate one mutant. Naked type-parameter returns get no fabricated values, but a same-typed parameter can still supply an identity mutant. Context-only generic types that cannot be named in the body are skipped with a reason. Literal leaves keep their type without making mutable arrays readonly. Generator mutants use the body's type before `Effect.fn` pipeables such as `Effect.scoped` or `Effect.map`.
 
-Run it from the package whose tests you want to check. In a monorepo that resolves workspace packages through built output, build the package's dependencies first.
+Run it from the package whose tests you want to check, or select that package explicitly from the workspace root:
+
+```sh
+pnpm exec mutant-cafe --project-root packages/my-package --file 'src/**/*.ts'
+```
+
+Vitest uses the selected package as its working directory and discovers its config there. Relative paths such as `--tsconfig`, `--file` and `--output` use the selected package directory. Without `--project-root`, this is the current directory. In a monorepo that resolves workspace packages through built output, build the package's dependencies first.
 
 | Flag | Meaning |
 | --- | --- |
@@ -47,6 +53,7 @@ Run it from the package whose tests you want to check. In a monorepo that resolv
 | `--summary-md <file>` | write the Markdown summary to a file |
 | `--summary-marker <text>` | override the first-line `<!-- mutant.cafe -->` marker |
 | `--advisory` | exit 0 for outcomes and baseline failure; usage and internal errors still fail |
+| `--project-root <dir>` | package directory for mutation and Vitest; absolute or relative to the current directory |
 | `--file <glob>`, `--exclude <glob>` | choose source files (repeatable) |
 | `--jobs <n>` | scratch copies tested in parallel |
 | `--copy-include <glob>` | copy Git-ignored files matching this glob into each scratch copy (repeatable); replaces `copy.include` from config. See [What scratch copies](#what-scratch-copies) |

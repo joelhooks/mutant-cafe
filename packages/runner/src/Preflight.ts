@@ -123,9 +123,13 @@ if (otherRunner) {
           try {
             const self = pkg.name && (specifier === pkg.name || specifier.startsWith(pkg.name + '/'));
             target = self ? fileURLToPath(import.meta.resolve(specifier)) : createRequire(file).resolve(specifier);
-            if (self && (!/\.[cm]?tsx?$/.test(target) || /\.d\.[cm]?ts$/.test(target))) {
-              source = mappedSource(target, exportTypes(specifier));
-              built.push({ importer: file, source, reason: relative(root, file) + ' imports ' + specifier + '; self entry resolves to built output ' + relative(root, target) + ', not mutated TypeScript source' + (source ? '; mapped source ' + relative(root, source) : '; source mapping unavailable') });
+            if (self) {
+              // Static exports (JSON, CSS, etc.) are not a second copy of the code.
+              if (!/\.[cm]?[jt]sx?$/.test(target)) continue;
+              if (/\.[cm]?jsx?$/.test(target) || /\.d\.[cm]?ts$/.test(target)) {
+                source = mappedSource(target, exportTypes(specifier));
+                built.push({ importer: file, source, reason: relative(root, file) + ' imports ' + specifier + ' from built output ' + relative(root, target) + '. Vitest is testing built code, not mutated TypeScript source (' + (source ? 'mapped source ' + relative(root, source) : 'source mapping unavailable') + '). Fix: make Vitest resolve ' + specifier + ' to its TypeScript source.' });
+              }
             }
           } catch { continue; }
         }

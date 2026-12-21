@@ -141,12 +141,14 @@ export function makeTypeScriptOracle(): TypeOracle {
                   const b = source.getLineAndCharacterOfPosition(end);
                   const beforePipeables = wrapped && ts.isFunctionExpression(node) ? generatorContract(node, checker) : undefined;
                   const shape = beforePipeables?.shape ?? shapeOf(type, checker, node, body);
+                  const predicate = shape.kind === "Boolean" ? predicateEdit(node, signature, checker, source, start) : undefined;
                   const originals = generator ? equivalentLiteralValues(body) : equivalentSuccessValues(body, checker);
                   if ((!beforePipeables && (type.flags & ts.TypeFlags.TypeParameter) && !("values" in shape && shape.values.length)) || (beforePipeables ? !nameableContract(beforePipeables, checker, node) : hasUnnameableType(type, checker, node))) {
                     notMutated.push({ file, functionName: name, span: nodeSpan(node), reason: "generic: naked or context-only type-parameter return" });
                   } else found.push({
                     file, name, functionLike: true, functionSpan: nodeSpan(body), generationIssue: () => typedCallIssue(body, checker), notices: shapeNotices(shape, type, checker, node), returnType: beforePipeables?.text ?? returnTypeText(type, checker, node),
                     displayReturnType: node.type?.getText(source) ?? checker.typeToString(type, node),
+                    ...(predicate && { predicate }),
                     skipReason: beforePipeables ? `no synthesizable generator success value: ${beforePipeables.text}` : synthesisReason(type, checker, node),
                     equivalentValues: shape.kind === "Void" && ts.isBlock(body) && body.statements.length === 0 ? ["{}"]
                       : "values" in shape ? shape.values.filter((value) => isEquivalentSuccess(value.text, shape.kind === "Effect" ? originals : equivalentLiteralValues(body))).map((value) => value.text) : [],
@@ -662,6 +664,24 @@ function constructError(type: ts.Type, checker: ts.TypeChecker, location: ts.Nod
     }
   }
   return synthetic();
+}
+
+function predicateEdit(node: FunctionNode, signature: ts.Signature, checker: ts.TypeChecker, source: ts.SourceFile, bodyStart: number): MutableFunction["predicate"] {
+  const predicate = checker.getTypePredicateOfSignature(signature);
+  if (!predicate || (predicate.kind !== ts.TypePredicateKind.Identifier && predicate.kind !== ts.TypePredicateKind.This)) return;
+  if (node.type) return { startOffset: bodyStart, prefix: "" };
+
+  const annotation = checker.typePredicateToString(predicate, node, ts.TypeFormatFlags.NoTruncation);
+  const closingParen = node.getChildren(source).find(child => child.kind === ts.SyntaxKind.CloseParenToken);
+  if (closingParen) {
+    const startOffset = closingParen.getEnd();
+    return { startOffset, prefix: `: ${annotation}${source.text.slice(startOffset, bodyStart)}` };
+  }
+  // A contextually typed single-parameter arrow can omit its parentheses.
+  const parameter = node.parameters[0];
+  if (!ts.isArrowFunction(node) || !parameter) return;
+  const startOffset = parameter.getStart(source);
+  return { startOffset, prefix: `(${parameter.getText(source)}): ${annotation}${source.text.slice(parameter.getEnd(), bodyStart)}` };
 }
 
 // Without UseAliasDefinedOutsideCurrentScope the checker emits import("./module").Name
