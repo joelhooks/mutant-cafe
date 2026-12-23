@@ -22,7 +22,7 @@ Other mutants, all chosen from the checker's view of the return type:
 
 ## Use it
 
-Needs Node 24 or later, a `tsconfig.json`, and a passing suite on Vitest 5 or newer. Older Vitest versions stop during preflight with exit 8 and the installed version.
+Needs Node 24 or later, a `tsconfig.json`, and a passing suite on Vitest 5 or newer (default) or Bun (opt in with `--runner bun`). Older Vitest versions stop during preflight with exit 8 and the installed version.
 
 ```sh
 npm install -D mutant-cafe
@@ -40,10 +40,11 @@ Run it from the package whose tests you want to check, or select that package ex
 pnpm exec mutant-cafe --project-root packages/my-package --file 'src/**/*.ts'
 ```
 
-Vitest uses the selected package as its working directory and discovers its config there. Relative paths such as `--tsconfig`, `--file` and `--output` use the selected package directory. Without `--project-root`, this is the current directory. In a monorepo that resolves workspace packages through built output, build the package's dependencies first.
+The test runner uses the selected package as its working directory and discovers its config there. Relative paths such as `--tsconfig`, `--file` and `--output` use the selected package directory. Without `--project-root`, this is the current directory. In a monorepo that resolves workspace packages through built output, build the package's dependencies first.
 
 | Flag | Meaning |
 | --- | --- |
+| `--runner vitest\|bun` | choose Vitest (default) or cold `bun test` |
 | `--list` | print mutants, per-file counts, the total and the not-mutated count, then exit |
 | `--exported-only` | only exported binding paths, curried returns and Layer service methods; exclude local helpers |
 | `--in-diff <file>` | only mutants on lines a unified diff adds or changes |
@@ -53,7 +54,7 @@ Vitest uses the selected package as its working directory and discovers its conf
 | `--summary-md <file>` | write the Markdown summary to a file |
 | `--summary-marker <text>` | override the first-line `<!-- mutant.cafe -->` marker |
 | `--advisory` | exit 0 for outcomes and baseline failure; usage and internal errors still fail |
-| `--project-root <dir>` | package directory for mutation and Vitest; absolute or relative to the current directory |
+| `--project-root <dir>` | package directory for mutation and the test runner; absolute or relative to the current directory |
 | `--file <glob>`, `--exclude <glob>` | choose source files (repeatable) |
 | `--jobs <n>` | scratch copies tested in parallel |
 | `--copy-include <glob>` | copy Git-ignored files matching this glob into each scratch copy (repeatable); replaces `copy.include` from config. See [What scratch copies](#what-scratch-copies) |
@@ -189,6 +190,12 @@ At the start of a run, mutant.cafe prints the size of one copy to stderr, for ex
 
 For built-in Node pools, mutant.cafe checks an empty related selection once per source file with a temporary module-load poison. The full suite must pass, its control hook must run, and no module-load signal may appear before any mutants in that file can be returned as untested without execution. A caught dynamic import still emits the signal, so it keeps per-mutant fallback. Probes and their durations appear in `reachabilityProbes` in the report. Unsupported pools and unreliable selections keep the existing fallback. This optimization applies to both cold and warm modes.
 
+Use `npx mutant-cafe --runner bun` with Bun on your PATH. Each scratch copy starts a fresh Bun process for the baseline and each mutant. The runner reads simple `bun test` commands in `scripts.test` for environment assignments, preloads and filters. Quoted test-name filters such as `bun test -t 'chosen|also'` keep their regex operators. The runner skips shell wrappers, pipelines and setup commands. Use package-relative paths. The baseline respects the script’s test timeout. The runner controls mutant timeouts, bail and JUnit reporting. Once Bun exits, the runner finishes process cleanup before reusing the scratch copy. Cleanup time cannot turn a completed run into a timeout. If cleanup cannot confirm that owned processes exited or finds another process still using the scratch copy, the runner keeps the result and retires the copy. It never signals a process whose ownership it cannot verify. Combining `--warm` with Bun is a usage error.
+
+Bun runs the full configured suite for the baseline. For mutants it can narrow the run to test files listed in the baseline JUnit report that transitively import the changed file through literal relative imports. If a candidate file registered no tests and Bun omitted it from the report, the runner falls back to the full suite. Type-only imports, type-only re-exports and comments do not establish a runtime dependency. It runs the full suite when selection is empty or uncertain, including path aliases, external packages, `mock.module`, preloads, custom filters and inherited TypeScript configs. A baseline with no executed tests fails. A passing related run counts as missed. A passing full-suite fallback counts as untested because Bun has no reachability probe. A failing fallback still counts as caught.
+
+Bun test files can share state within a process. Selection falls back for explicit global access such as `globalThis`, but static imports cannot reveal every dependency on test order or shared state. Use a package test script with an explicit suite filter to force the full configured suite. The runner drains child output and retains its last 64 KiB for diagnostics.
+
 Vitest first runs tests related to the mutated file. When that selects no test files, mutant.cafe reruns the package's full suite within the remaining budget. A failing fallback counts as caught, including dynamic-import consumers. A passing fallback is untested, not missed: unrelated passing tests do not prove they reached the mutant.
 
 Before the baseline, mutant.cafe checks `package.json`'s test script and asks the installed Vitest for its resolved test files. It warns when another runner owns the test script or a test importing a target is omitted. Test support imported by selected tests is not an omitted suite. Affected viable mutants are unreliable and are not scored as missed; their diagnostics name the script or omitted test. Common wrappers (`pnpm exec vitest`, `npx vitest`, `cross-env … vitest`, chained commands and `vitest --project`) count as Vitest scripts. Delegated scripts such as `turbo run test` or `pnpm -r test` are unverified, not declared non-Vitest.
@@ -205,7 +212,7 @@ Selection and partial failures come from Vitest's reporter hooks, not its human-
 
 The baseline has a 30-minute overall hang guard, including selection and process startup. Set `--baseline-timeout 2400` (seconds), or `baselineTimeoutMs` in `mutants.config.json`, for a longer suite. Expiry reports `BaselineTimedOut`, names the limit and flag, and exits 3 rather than calling the original tests failed. Each paired calibration run uses that same baseline budget independently, across all scratch copies. Each cold execution also includes startup in its existing per-run budget. Cold runs launch the installed project's Vitest bin through the current runtime, without an npm wrapper or shell lookup; the printed command names the actual generated launcher. Cleanup runs after deadline expiry before the next execution.
 
-Cold, warm and preflight launches inherit only supported resolution flags from the parent runtime arguments: `--conditions` (`-C`), `--import`, `--require` (`-r`), Bun's `--preload`, and Node's `--experimental-loader` (`--loader`) and `--experimental-import-meta-resolve`. Relative preload and loader paths resolve from the original working directory. Debugger, entry, test and watch modes are dropped with a warning; other runtime arguments are not replayed. The installed runner is still Vitest when launched through Bun, not `bun test`.
+Cold, warm and preflight launches inherit only supported resolution flags from the parent runtime arguments: `--conditions` (`-C`), `--import`, `--require` (`-r`), Bun's `--preload`, and Node's `--experimental-loader` (`--loader`) and `--experimental-import-meta-resolve`. Relative preload and loader paths resolve from the original working directory. Debugger, entry, test and watch modes are dropped with a warning; other runtime arguments are not replayed. Launching the CLI through Bun still defaults to Vitest. Select `bun test` explicitly with `--runner bun`.
 
 Set `MUTANT_CAFE_PROCESS_TRACE=/absolute/path/trace.jsonl` to opt into timestamped startup and cleanup stages: parent spawn, preload, birth inspection, child spawn, Vitest resolution/start, test-module start and cwd inspection. Traces append process IDs, times and stage details, not arguments, environment contents or test output. No trace file is written by default.
 

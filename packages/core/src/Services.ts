@@ -82,8 +82,10 @@ export interface TestRun {
 export class TestRunner extends Context.Service<
   TestRunner,
   {
-    readonly open?: (dir: ScratchDir, cold: boolean, warm?: boolean, mutants?: number) => Effect.Effect<void, TestSpawnError, Scope.Scope>;
+    readonly open?: (dir: ScratchDir, cold: boolean, warm?: boolean, mutants?: number, runner?: "vitest" | "bun") => Effect.Effect<void, TestSpawnError, Scope.Scope>;
     readonly invalidate?: (dir: ScratchDir, file: string) => Effect.Effect<void, TestSpawnError>;
+    /** True when an owned test process in this scratch copy may have survived cleanup; the copy must not be reused. */
+    readonly retired?: (dir: ScratchDir) => Effect.Effect<boolean>;
     readonly stats?: Effect.Effect<{ readonly hostRestarts: number; readonly poolResets: number }>;
     readonly calibrate?: (dir: ScratchDir, testableMutants: number, copies: number) => Effect.Effect<Partial<Baseline>, BaselineFailed | BaselineTimedOut | TestSpawnError>;
     readonly selectRelated?: (dir: ScratchDir, file: string) => Effect.Effect<ReadonlyArray<string> | undefined, TestSpawnError>;

@@ -7,6 +7,8 @@ import * as Console from "effect/Console";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -159,6 +161,28 @@ interface CleanupState {
   readonly failure: string | undefined;
 }
 
+// A slow mkdtemp must not hold up a test deadline. Only the wait is
+// interruptible. Either the scope owns the directory or a detached cleanup
+// removes it on arrival. An ownership sweep can retain its ledger for diagnosis.
+export function scopedProcessDirectory(
+  fs: FileSystem.FileSystem,
+  prefix: string,
+  shouldRemove: (directory: string) => Effect.Effect<boolean> = () => Effect.succeed(true),
+) {
+  const remove = (directory: string) => fs.remove(directory, { recursive: true }).pipe(
+    Effect.interruptible, Effect.timeout(2000),
+    Effect.catch(error => Console.warn(`Warning: cannot remove temporary directory ${directory}: ${error.message}`)));
+  return Effect.uninterruptibleMask(restore => Effect.gen(function* () {
+    const allocation = yield* Effect.forkDetach(fs.makeTempDirectory({ prefix }));
+    const allocated = yield* restore(Fiber.await(allocation)).pipe(Effect.onInterrupt(() => Fiber.await(allocation).pipe(
+      Effect.flatMap(exit => Exit.isSuccess(exit) ? remove(exit.value) : Effect.void), Effect.forkDetach, Effect.asVoid)));
+    const directory = yield* allocated;
+    yield* Effect.addFinalizer(() => shouldRemove(directory).pipe(
+      Effect.flatMap(clean => clean ? remove(directory) : Effect.void)));
+    return directory;
+  }));
+}
+
 export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (scratch?: string, onBackstop?: (durationMs: number) => void, processesSince?: number) {
   const fs = yield* FileSystem.FileSystem;
   const bun = process.versions.bun !== undefined;
@@ -167,15 +191,21 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
   const acquisitionError = (script: string) => (error: { readonly message: string }) => new TestSpawnError({
     command: [process.execPath, ...launchArgs(script)], message: `Cannot prepare process ownership: ${error.message}`
   });
-  const directory = yield* fs.makeTempDirectory({ prefix: "mutant-processes-" }).pipe(
-    Effect.mapError(acquisitionError("<unallocated ownership preload>")));
+  type Outcome = "clean" | "warning";
+  // Assigned once the sweep exists. Until then no owned process was spawned.
+  let release: Effect.Effect<Outcome> = Effect.succeed("clean");
+  const directory = yield* scopedProcessDirectory(fs, "mutant-processes-", dir =>
+    Effect.suspend(() => release).pipe(
+      Effect.map(outcome => outcome === "clean"),
+      Effect.ensuring(Effect.sync(() => { liveLedgers.delete(`${dir}/pids.jsonl`); })))
+  ).pipe(Effect.mapError(acquisitionError("<unallocated ownership preload>")));
+  liveLedgers.add(`${directory}/pids.jsonl`);
   const ledger = `${directory}/pids.jsonl`;
   const script = `${directory}/register.mjs`;
   const token = yield* Effect.sync(randomUUID);
   const url = pathToFileURL(script).href;
   yield* fs.writeFileString(ledger, "").pipe(Effect.mapError(acquisitionError(script)));
   yield* fs.writeFileString(script, preloadSource).pipe(Effect.mapError(acquisitionError(script)));
-  liveLedgers.add(ledger);
   const trace = (stage: string, details: { readonly [key: string]: number | string } = {}) => {
     const destination = process.env.MUTANT_CAFE_PROCESS_TRACE;
     return destination ? Clock.currentTimeMillis.pipe(Effect.flatMap(at => fs.writeFileString(destination, JSON.stringify({ at, pid: process.pid, ppid: process.ppid, stage, ...details }) + "\n", { flag: "a" })), Effect.timeout(100), Effect.catch(() => Effect.void)) : Effect.void;
@@ -299,6 +329,9 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
     }
   });
   // A scratch-path match nominates a survivor for warning, never for killing.
+  // The cleanup outcome ignores it, so Vitest host reuse is unchanged. Callers
+  // that retire scratch copies read it separately.
+  let unownedSurvivors: ReadonlyArray<number> = [];
   const inspectUnowned = Effect.gen(function* () {
     if (!scratch) return;
     const table = lastSnapshot ?? (yield* snapshot);
@@ -309,9 +342,11 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
     }));
     const candidates = new Set<number>();
     // A process older than this scratch session cannot have been started by its
-    // tests. Round down for ps's one-second birth precision. No signal uses this
+    // tests. Round down for ps's one-second birth precision, and allow one more
+    // second: Linux derives lstart from a whole-second boot time, so a child
+    // can appear born before the session opened. No signal uses this
     // warning-only fence; Linux ownership-label discovery remains unchanged.
-    const since = processesSince === undefined ? -Infinity : Math.floor(processesSince / 1000) * 1000;
+    const since = processesSince === undefined ? -Infinity : Math.floor(processesSince / 1000) * 1000 - 1000;
     const possible = [...table.values()].filter(item => !known.has(item.pid) && (processesSince === undefined || Date.parse(item.birth + " UTC") >= since));
     for (const item of possible) if (item.argv.includes(scratch)) candidates.add(item.pid);
     if (process.platform === "linux") yield* Effect.forEach(possible.map(item => item.pid), pid => fs.readLink(`/proc/${pid}/cwd`).pipe(
@@ -328,6 +363,7 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
       }
     }
     const survivors = [...candidates].filter(pid => table.has(pid) && !known.has(pid));
+    unownedSurvivors = survivors;
     if (survivors.length) yield* Console.warn(`Warning: unowned scratch-related process PIDs ${survivors.join(", ")} survived; not signalled because ownership is unproven`);
   }).pipe(Effect.catch(() => Console.warn("Warning: cannot inspect unowned scratch-related survivors; no unverified PID was signalled")));
   const warnUnowned = Effect.gen(function* () {
@@ -340,7 +376,6 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
     yield* Effect.sync(() => onBackstop?.(elapsed));
   });
   const semaphore = yield* Semaphore.make(1);
-  type Outcome = "clean" | "warning";
   let closed: Outcome | undefined;
   const sweep = (preserved: ReadonlyArray<number>, retained: ReadonlyArray<Record> = []) => Effect.scoped(Effect.gen(function* () {
   deadline = performance.now() + 10_000;
@@ -400,14 +435,13 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
   return result.failure ? "warning" as const : "clean" as const;
   })).pipe(Effect.uninterruptible);
   const reap = (preserved: ReadonlyArray<number>, retained: ReadonlyArray<Record> = []) => semaphore.withPermit(Effect.suspend(() => closed === undefined ? sweep(preserved, retained) : Effect.succeed(closed)));
-  const cleanup = semaphore.withPermit(Effect.gen(function* () {
+  // The first sweep's outcome is final: "warning" means an owned process may
+  // survive, so callers must not reuse its working directory.
+  const cleanup: Effect.Effect<Outcome> = semaphore.withPermit(Effect.gen(function* () {
     if (closed === undefined) closed = yield* sweep([]);
+    return closed;
   }));
-  yield* Effect.addFinalizer(() => Effect.gen(function* () {
-    yield* cleanup;
-    if (closed === "clean") yield* fs.remove(directory, { recursive: true }).pipe(Effect.interruptible, Effect.timeout(2000),
-      Effect.catch(error => Console.warn(`Warning: cannot remove process ledger directory: ${error.message}`)));
-  }).pipe(Effect.ensuring(Effect.sync(() => { liveLedgers.delete(ledger); }))));
+  release = cleanup;
   const existing = process.env.NODE_OPTIONS ?? "";
   const dropped = [...new Set(inherited.dropped)].filter(flag => !warnedRuntimeFlags.has(flag));
   if (dropped.length) {
@@ -422,7 +456,10 @@ export const acquireProcessTree = Effect.fn("ProcessTree.acquire")(function* (sc
       NODE_OPTIONS: `${existing} --import=${url}`.trim(),
       ...(bun ? { BUN_OPTIONS: `${process.env.BUN_OPTIONS ?? ""} --preload=${url}`.trim() } : {}) },
     launchArgs: launchArgs(script),
-    addRoot: (pid: number) => { roots.add(pid); }, cleanup, reap, trace
+    preloadPath: script,
+    addRoot: (pid: number) => { roots.add(pid); }, cleanup, reap, trace,
+    // PIDs the latest scratch backstop positively saw alive without proven ownership.
+    unownedSurvivors: Effect.sync(() => unownedSurvivors)
   };
 });
 export type OwnedProcessTree = Effect.Success<ReturnType<typeof acquireProcessTree>>;

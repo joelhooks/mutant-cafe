@@ -27,6 +27,9 @@ jobs:
         with:
           bun-version: '1.4.3'
       - run: pnpm install --frozen-lockfile
+      - name: Test the native Bun runner and mutation outcomes
+        working-directory: packages/runner
+        run: bun ../../node_modules/vitest/vitest.mjs run test/bun-test-runner.test.ts --reporter=verbose --maxWorkers=2
       - name: Test Bun process ownership
         working-directory: packages/runner
         run: bun ../../node_modules/vitest/vitest.mjs run test/bun.test.ts --maxWorkers=2
@@ -42,3 +45,6 @@ jobs:
       - name: Test the recorded Bun baseline command
         working-directory: packages/cli
         run: bun ../../node_modules/vitest/vitest.mjs run test/cli.test.ts --maxWorkers=2 -t 'prints TypeScript diagnostics and a failed baseline command'
+      - name: Test package selection with the Bun runner
+        working-directory: packages/cli
+        run: bun ../../node_modules/vitest/vitest.mjs run test/project-root.test.ts --maxWorkers=2 -t '(bun)'

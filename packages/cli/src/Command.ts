@@ -34,10 +34,11 @@ const flags = {
   summaryMd: Flag.String("summary-md").pipe(Flag.optional, Flag.withDescription("Write Markdown summary to this file")),
   summaryMarker: Flag.String("summary-marker").pipe(Flag.withDefault("<!-- mutant.cafe -->"), Flag.withDescription("Override the first-line sticky-comment marker")),
   advisory: Flag.Boolean("advisory").pipe(Flag.withDefault(false), Flag.withDescription("Exit 0 for outcomes and baseline failure; keep usage/internal errors")),
-  projectRoot: Flag.String("project-root").pipe(Flag.optional, Flag.withDescription("Package directory to mutate and run Vitest in; default current directory")),
+  projectRoot: Flag.String("project-root").pipe(Flag.optional, Flag.withDescription("Package directory to mutate and run the test runner in; default current directory")),
   include: Flag.String("file").pipe(Flag.atLeast(0), Flag.withDescription("Include source glob relative to package root; repeatable")),
   exclude: Flag.String("exclude").pipe(Flag.atLeast(0), Flag.withDescription("Exclude source glob; repeatable")),
   exportedOnly: Flag.Boolean("exported-only").pipe(Flag.withDefault(false), Flag.withDescription("Only exported binding paths, returned curried functions and Layer service methods; exclude local helpers")),
+  runner: Flag.String("runner").pipe(Flag.withDefault("vitest"), Flag.withDescription("Test runner: vitest (default) or bun (cold only)")),
   warm: Flag.Boolean("warm").pipe(Flag.withDefault(false), Flag.withDescription("Force a persistent Vitest instance instead of automatic selection")),
   cold: Flag.Boolean("cold").pipe(Flag.withDefault(false), Flag.withDescription("Start a fresh Vitest process for each test execution")),
   jobs: Flag.Int("jobs").pipe(Flag.optional, Flag.withDescription("Concurrent scratch/test workers; default 1")),
@@ -57,6 +58,8 @@ export const makeCommand = (options: {
 }) => Command.make("mutant-cafe", flags, (input) => Effect.gen(function*() {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  if (input.runner !== "vitest" && input.runner !== "bun") return yield* new UsageError({ message: "--runner expects vitest or bun" });
+  if (input.runner === "bun" && input.warm) return yield* new UsageError({ message: "--runner bun does not support --warm" });
   const projectRoot = Option.getOrUndefined(input.projectRoot);
   const root = path.resolve(options.root, projectRoot ?? ".");
   if (projectRoot !== undefined) {
@@ -95,6 +98,7 @@ export const makeCommand = (options: {
     exclude: input.exclude.length > 0 ? input.exclude : fileConfig.exclude ?? [],
     functionFilter: fileConfig.functionFilter ?? [],
     ...(inDiff === undefined ? {} : { inDiff }),
+    runner: input.runner,
     cold: input.cold,
     warm: input.warm,
     jobs: Option.getOrElse(input.jobs, () => fileConfig.jobs ?? 1),
