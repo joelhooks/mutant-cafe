@@ -7,6 +7,10 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous availability gate for skipIf before Effect runtime starts.
+import { spawnSync } from "node:child_process";
+
+const hasBun = spawnSync("bun", ["--version"], { stdio: "ignore" }).status === 0;
 
 for (const mode of ["cold", "warm"] as const) it.live(`scores only the selected package with --project-root (${mode})`, () => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -45,7 +49,7 @@ for (const mode of ["cold", "warm"] as const) it.live(`scores only the selected 
   expect(report.results.map(result => result.outcome)).toEqual(["caught", "caught"]);
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)), 30_000);
 
-it.live("scores only the selected package with --project-root (bun)", () => Effect.gen(function* () {
+it.live.skipIf(!hasBun)("scores only the selected package with --project-root (bun)", () => Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "mutant-project-root-bun-" }).pipe(Effect.flatMap(fs.realPath));
