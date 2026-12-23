@@ -45,3 +45,6 @@ jobs:
       - name: Test the recorded Bun baseline command
         working-directory: packages/cli
         run: bun ../../node_modules/vitest/vitest.mjs run test/cli.test.ts --maxWorkers=2 -t 'prints TypeScript diagnostics and a failed baseline command'
+      - name: Test package selection with the Bun runner
+        working-directory: packages/cli
+        run: bun ../../node_modules/vitest/vitest.mjs run test/project-root.test.ts --maxWorkers=2 -t '(bun)'

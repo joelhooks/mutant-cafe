@@ -34,6 +34,7 @@ const flags = {
   summaryMd: Flag.String("summary-md").pipe(Flag.optional, Flag.withDescription("Write Markdown summary to this file")),
   summaryMarker: Flag.String("summary-marker").pipe(Flag.withDefault("<!-- mutant.cafe -->"), Flag.withDescription("Override the first-line sticky-comment marker")),
   advisory: Flag.Boolean("advisory").pipe(Flag.withDefault(false), Flag.withDescription("Exit 0 for outcomes and baseline failure; keep usage/internal errors")),
+  projectRoot: Flag.String("project-root").pipe(Flag.optional, Flag.withDescription("Package directory to mutate and run the test runner in; default current directory")),
   include: Flag.String("file").pipe(Flag.atLeast(0), Flag.withDescription("Include source glob relative to package root; repeatable")),
   exclude: Flag.String("exclude").pipe(Flag.atLeast(0), Flag.withDescription("Exclude source glob; repeatable")),
   exportedOnly: Flag.Boolean("exported-only").pipe(Flag.withDefault(false), Flag.withDescription("Only exported binding paths, returned curried functions and Layer service methods; exclude local helpers")),
@@ -57,9 +58,16 @@ export const makeCommand = (options: {
 }) => Command.make("mutant-cafe", flags, (input) => Effect.gen(function*() {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const root = path.resolve(options.root);
   if (input.runner !== "vitest" && input.runner !== "bun") return yield* new UsageError({ message: "--runner expects vitest or bun" });
   if (input.runner === "bun" && input.warm) return yield* new UsageError({ message: "--runner bun does not support --warm" });
+  const projectRoot = Option.getOrUndefined(input.projectRoot);
+  const root = path.resolve(options.root, projectRoot ?? ".");
+  if (projectRoot !== undefined) {
+    const message = `--project-root must name an existing directory: ${JSON.stringify(projectRoot)}`;
+    if (!projectRoot) return yield* new UsageError({ message });
+    const info = yield* fs.stat(root).pipe(Effect.mapError(() => new UsageError({ message })));
+    if (info.type !== "Directory") return yield* new UsageError({ message });
+  }
   if (input.cold && input.warm) return yield* new UsageError({ message: "--warm and --cold are mutually exclusive" });
   const range = Option.getOrUndefined(input.inDiffRange);
   const inDiff = Option.getOrUndefined(input.inDiff);
